@@ -256,4 +256,73 @@ class SafetyGateTest {
             PunchEngine.timeWindowVerdict(PunchKind.CLOCK_IN, target - 75_000L, target),
         )
     }
+
+    @Test
+    fun resolveTimeWindowAllowsManualClockInAnytimeButStrictlyBlocksEarlyClockOut() {
+        val target = 1_700_000_000_000L
+
+        // 手动上班卡：提前 3 小时、提前 20 分钟、准点、迟到 2 分钟、迟到 2 小时都放行
+        for (offsetMs in listOf(
+            -3L * 3_600_000L,
+            -20L * 60_000L,
+            0L,
+            2L * 60_000L,
+            2L * 3_600_000L,
+        )) {
+            assertNull(
+                "手动上班卡在偏移 ${offsetMs / 1000}s 时应放行",
+                PunchEngine.resolveTimeWindowVerdict(
+                    kind = PunchKind.CLOCK_IN,
+                    now = target + offsetMs,
+                    targetAt = target,
+                    earlyWindowMs = 0L,
+                    allowAnyEarlyClockIn = true,
+                    allowLate = true,
+                ),
+            )
+        }
+
+        // 手动下班卡：哪怕传了 allowAnyEarlyClockIn=true / allowLate=true，下班前与 +1s 仍必须拒绝
+        for (offsetMs in listOf(-3_600_000L, -1_000L, 0L, 1_000L)) {
+            val verdict = PunchEngine.resolveTimeWindowVerdict(
+                kind = PunchKind.CLOCK_OUT,
+                now = target + offsetMs,
+                targetAt = target,
+                earlyWindowMs = 7_200_000L,
+                allowAnyEarlyClockIn = true,
+                allowLate = true,
+            )
+            assertTrue(
+                "下班卡在 target+${offsetMs / 1000}s 必须被拒绝（严禁早退），实际=$verdict",
+                verdict is PunchEngine.TimeWindowVerdict.Early,
+            )
+        }
+        assertNull(
+            "下班卡在 target+2s 放行",
+            PunchEngine.resolveTimeWindowVerdict(
+                kind = PunchKind.CLOCK_OUT,
+                now = target + 2_000L,
+                targetAt = target,
+                earlyWindowMs = 0L,
+                allowAnyEarlyClockIn = true,
+                allowLate = true,
+            ),
+        )
+
+        // 自动闹钟上班卡仍严格守住 [target-75s, target+55s]
+        assertTrue(
+            PunchEngine.resolveTimeWindowVerdict(
+                kind = PunchKind.CLOCK_IN,
+                now = target - 76_000L,
+                targetAt = target,
+            ) is PunchEngine.TimeWindowVerdict.TooEarlyForClockIn,
+        )
+        assertTrue(
+            PunchEngine.resolveTimeWindowVerdict(
+                kind = PunchKind.CLOCK_IN,
+                now = target + 56_000L,
+                targetAt = target,
+            ) is PunchEngine.TimeWindowVerdict.Late,
+        )
+    }
 }

@@ -606,6 +606,10 @@ class PunchForegroundService : Service() {
 
         val engine = PunchEngine(applicationContext)
 
+        val isManual = punchSource == SOURCE_MANUAL
+        val allowAnyEarlyClockIn = isManual && kind == PunchKind.CLOCK_IN
+        val effectiveAllowLate = allowLateConfirmed || (isManual && kind == PunchKind.CLOCK_IN)
+
         val earlyWindowMs = if (isArrivalSource(punchSource)) {
             com.dingdinggo.app.core.BtPunchRule.earlyWindowMsOf(
                 com.dingdinggo.app.core.BtTriggerStore.earlyWindowMinutes.value,
@@ -619,7 +623,8 @@ class PunchForegroundService : Service() {
             targetAt = gateTargetAt,
             holdUntilTarget = prewarm,
             earlyWindowMs = earlyWindowMs,
-            allowLate = allowLateConfirmed,
+            allowAnyEarlyClockIn = allowAnyEarlyClockIn,
+            allowLate = effectiveAllowLate,
         )
 
         val finishedAt = System.currentTimeMillis()
@@ -628,7 +633,7 @@ class PunchForegroundService : Service() {
             (result.actualTimeText?.let { " actualTime=" + it } ?: ""))
 
         // 早上首次触发撞上迟到边界：发出高优先级通知与屏幕确认窗，不直接报警失败
-        if (result.rejectedLate && !allowLateConfirmed && kind == PunchKind.CLOCK_IN) {
+        if (result.rejectedLate && !effectiveAllowLate && kind == PunchKind.CLOCK_IN) {
             val now = System.currentTimeMillis()
             val settings = AppConfig.settings.value
             val dayStart = PunchSchedule.startOfDay(now)

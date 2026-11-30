@@ -575,6 +575,7 @@ class PunchEngine(private val context: Context) {
         /** 判断当前页面文本是否属于考勤打卡页（含弹窗遮挡态，纯函数可单测） */
         internal fun isAttendancePage(text: String): Boolean {
             if (text.isEmpty()) return false
+            if (DingTalkUi.containsSessionExpiredDialog(text) != null) return false
 
             // 推送格式是 "考勤打卡: 11-11 考勤全部正常"，特征是「考勤打卡」后紧跟冒号。
             if (text.contains("考勤打卡:") || text.contains("考勤打卡：")) {
@@ -830,6 +831,47 @@ class PunchEngine(private val context: Context) {
             }
             return null
         }
+
+        /**
+         * 结合业务放行规则的统一时间窗判定（纯函数，可直接单测）：
+         * - 手动上班打卡（allowAnyEarlyClockIn=true）支持全时段提前打卡；
+         * - 蓝牙/Wi-Fi 到达触发支持早到窗口放宽；
+         * - 上班迟到仅在用户显式确认或手动上班打卡时放行；
+         * - 下班卡在配置下班时间 + 2 秒之前一律拒绝，任何选项都不能绕过。
+         */
+        internal fun resolveTimeWindowVerdict(
+            kind: PunchKind,
+            now: Long,
+            targetAt: Long,
+            earlyWindowMs: Long = 0L,
+            allowAnyEarlyClockIn: Boolean = false,
+            allowLate: Boolean = false,
+        ): TimeWindowVerdict? {
+            val raw = timeWindowVerdict(kind, now, targetAt) ?: return null
+            return when (raw) {
+                is TimeWindowVerdict.TooEarlyForClockIn -> {
+                    if (kind == PunchKind.CLOCK_IN && allowAnyEarlyClockIn) {
+                        null
+                    } else if (kind == PunchKind.CLOCK_IN && earlyWindowMs > 0L) {
+                        val btEarliest = targetAt - earlyWindowMs
+                        if (now >= btEarliest) null else raw
+                    } else {
+                        raw
+                    }
+                }
+
+                is TimeWindowVerdict.Late -> {
+                    if (com.dingdinggo.app.core.LateConfirmRule.isLateAllowedForKind(kind, allowLate)) {
+                        null
+                    } else {
+                        raw
+                    }
+                }
+
+                // 下班提前卡一律拒绝，任何开关都不可放行
+                is TimeWindowVerdict.Early -> raw
+            }
+        }
     }
 
     /** 时间窗口判定结果（与 UI/日志文案解耦，便于单测） */
@@ -943,6 +985,10 @@ class PunchEngine(private val context: Context) {
          */
         earlyWindowMs: Long = 0L,
         /**
+         * 是否允许「上班打卡」在任意时间提前执行（用于首页手动打上班卡；绝不影响下班卡）。
+         */
+        allowAnyEarlyClockIn: Boolean = false,
+        /**
          * 是否经用户显式确认放行迟到红线（仅对 [PunchKind.CLOCK_IN] 生效）。
          */
         allowLate: Boolean = false,
@@ -1053,16 +1099,7 @@ class PunchEngine(private val context: Context) {
             }
 
             // ---- 5. 进入考勤页 ----
-            val navOk = when (pref) {
-                ChannelPreference.ACCESSIBILITY_ONLY -> navigateWithAccessibility()
-                ChannelPreference.ROOT_ONLY -> navigateWithRoot()
-                ChannelPreference.AUTO -> navigateWithAccessibility().also { ok ->
-                    if (!ok) {
-                        log("无障碍导航失败，降级到 root 通道")
-                        channelUsed = "root"
-                    }
-                } || navigateWithRoot()
-            }
+            val navOk = navigateToAttendance(pref)
             if (!navOk) {
                 return fail(PunchStage.NAVIGATE, "无法进入考勤打卡页")
             }
@@ -1089,13 +1126,20 @@ class PunchEngine(private val context: Context) {
                 val waitMs = releaseAt - System.currentTimeMillis()
                 if (waitMs > 0L) {
                     log("预热完成，停在考勤页等待目标时刻（还有 " + (waitMs / 1000L) + " 秒）")
-                    // 分段等待，保证暂停/取消能立刻生效
+                    // 分段等待，保证暂停/取消能立刻生效；同时每 5 秒检测一次停留超时弹窗并主动刷新页面
                     var remaining = waitMs
+                    var waitedLoops = 0
                     while (remaining > 0) {
                         val slice = minOf(remaining, 1_000L)
                         delay(slice)
                         remaining -= slice
+                        waitedLoops++
                         currentCoroutineContext().ensureActive()
+                        if (remaining > 5_000L && waitedLoops % 5 == 0) {
+                            if (recoverFromSessionExpiredIfNeeded(pref)) {
+                                remaining = (releaseAt - System.currentTimeMillis()).coerceAtLeast(0L)
+                            }
+                        }
                     }
                     log("已到目标时刻，开始点击")
                 } else {
@@ -1119,10 +1163,20 @@ class PunchEngine(private val context: Context) {
                         return fail(PunchStage.LAUNCH, "预热恢复后钉钉切回失败")
                     }
                 }
+
+                // 预热停留结束前再兜底排查一次停留超时弹窗，避免过点点击无效
+                recoverFromSessionExpiredIfNeeded(pref)
             }
 
             // ---- 5.5 安全闸门（绝不能跳过） ----
-            val guard = checkSafetyGate(kind, targetAt, earlyWindowMs, allowLate)
+            val guard = checkSafetyGate(
+                kind = kind,
+                scheduledTargetAt = targetAt,
+                earlyWindowMs = earlyWindowMs,
+                allowAnyEarlyClockIn = allowAnyEarlyClockIn,
+                allowLate = allowLate,
+                pref = pref,
+            )
             if (guard != null) {
                 return guard
             }
@@ -1204,7 +1258,30 @@ class PunchEngine(private val context: Context) {
             }
 
             // ---- 7. 确认结果（唯一成功依据） ----
-            val verdict = verifyResult(kind, alreadyDoneBefore)
+            var verdict = verifyResult(kind, alreadyDoneBefore)
+            if (verdict == null && recoverFromSessionExpiredIfNeeded(pref)) {
+                log("校验阶段检测到停留超时弹窗并已重新进入考勤页，补做状态检查与重试")
+                val recoveredDone = readTargetDoneState(kind)
+                if (recoveredDone && !alreadyDoneBefore) {
+                    verdict = "退出重进考勤页后状态卡显示已打卡"
+                } else if (!recoveredDone) {
+                    val retryGuard = checkSafetyGate(
+                        kind = kind,
+                        scheduledTargetAt = targetAt,
+                        earlyWindowMs = earlyWindowMs,
+                        allowAnyEarlyClockIn = allowAnyEarlyClockIn,
+                        allowLate = allowLate,
+                        pref = pref,
+                    )
+                    if (retryGuard != null) return retryGuard
+                    val reClicked = clickPunchButton(kind, pref, alreadyDoneBefore)
+                    verdict = if (reClicked) {
+                        verifyResult(kind, alreadyDoneBefore)
+                    } else {
+                        checkQuickPunchOrDone(kind, alreadyDoneBefore)
+                    }
+                }
+            }
             if (verdict == null) {
                 return fail(
                     PunchStage.VERIFY,
@@ -1732,6 +1809,72 @@ class PunchEngine(private val context: Context) {
      * 3. 轮询等待指纹变化（最多 6 秒）；
      * 4. 指纹没变 = 这一下没点到，换下一个候选重试。
      */
+    /** 统一导航进入考勤页（按通道偏好自动降级） */
+    private suspend fun navigateToAttendance(pref: ChannelPreference): Boolean = when (pref) {
+        ChannelPreference.ACCESSIBILITY_ONLY -> navigateWithAccessibility()
+        ChannelPreference.ROOT_ONLY -> navigateWithRoot()
+        ChannelPreference.AUTO -> navigateWithAccessibility().also { ok ->
+            if (!ok) {
+                log("无障碍导航失败，降级到 root 通道")
+                channelUsed = "root"
+            }
+        } || navigateWithRoot()
+    }
+
+    /** 若当前出现钉钉「页面停留时间过长，请退出考勤重新进入」弹窗，点「确定」并确保退出旧考勤页 */
+    private suspend fun dismissSessionExpiredAndLeaveAttendance(pref: ChannelPreference): Boolean {
+        val current = readCurrentPageText()
+        if (DingTalkUi.containsSessionExpiredDialog(current) == null) return false
+
+        log("检测到考勤页停留超时弹窗，点击「确定」退出考勤页以重新进入")
+        var confirmed = false
+        if (pref != ChannelPreference.ROOT_ONLY) {
+            val service = PunchAccessibilityService.get()
+            if (service != null &&
+                service.clickByText(DingTalkUi.SESSION_EXPIRED_CONFIRM, preferGesture = true)
+            ) {
+                confirmed = true
+                log("无障碍点击超时弹窗「确定」（" + service.lastClickDiagnostic + "）")
+            }
+        }
+        if (!confirmed && pref != ChannelPreference.ACCESSIBILITY_ONLY && RootShell.isAvailable()) {
+            val xml = RootShell.dumpUiHierarchy(timeoutMs = 3_000L)
+            val node = xml?.let { UiHierarchy.findNode(it, DingTalkUi.SESSION_EXPIRED_CONFIRM) }
+            if (node != null) {
+                channelUsed = "root"
+                RootShell.tap(node.centerX, node.centerY)
+                confirmed = true
+                log("root 点击超时弹窗「确定」@ " + node.centerX + "," + node.centerY)
+            }
+        }
+
+        delay(1200)
+
+        // 若点「确定」后只关闭了弹窗但仍停留在过期考勤页，补一次返回键彻底退出考勤页
+        val afterConfirm = readCurrentPageText()
+        if (DingTalkUi.containsSessionExpiredDialog(afterConfirm) != null || isAttendancePage(afterConfirm)) {
+            val backed = if (pref != ChannelPreference.ROOT_ONLY) {
+                PunchAccessibilityService.get()?.pressBack() == true
+            } else {
+                false
+            }
+            if (!backed && RootShell.isAvailable()) {
+                RootShell.execQuiet("input keyevent 4", timeoutMs = 4_000)
+            }
+            log("超时弹窗处理后仍在旧考勤页，已发送返回键退出过期页面")
+            delay(1000)
+        }
+        return true
+    }
+
+    /** 若命中停留超时弹窗则退出旧页面并重新进入考勤页 */
+    private suspend fun recoverFromSessionExpiredIfNeeded(pref: ChannelPreference): Boolean {
+        if (!dismissSessionExpiredAndLeaveAttendance(pref)) return false
+        val reentered = navigateToAttendance(pref)
+        log("停留超时弹窗恢复重新进入考勤页=" + reentered)
+        return reentered
+    }
+
     private suspend fun navigateWithAccessibility(): Boolean {
         val service = PunchAccessibilityService.get()
         if (service == null) {
@@ -1740,20 +1883,10 @@ class PunchEngine(private val context: Context) {
         }
         channelUsed = "accessibility"
 
-        // ==================== 导航顺序（按用户实测的真实路径）====================
-        //
-        // 用户明确说明：**打开钉钉默认在「消息」页，消息页顶部就有一个「打卡」
-        // 快捷入口，点它才是真正的打卡页面。**
-        //
-        // 所以主路径是：消息页顶部「打卡」→ 考勤页。
-        // 旧实现反着来：先进「工作台」→ 找「考勤打卡」应用图标，
-        // 把顶部快捷入口当兜底。真机日志里那句
-        // 「工作台 tab：当前已在考勤页」说明这条链路本来就走得磕磕绊绊。
-        //
-        // 现在的顺序：
-        //   1. 先试顶部「打卡」快捷入口（最短、最稳，正是用户说的那条）；
-        //   2. 不行再走「工作台」→「考勤打卡」；
-        //   3. 都不行返回 false，由调用方降级到 root 通道。
+        // 如果打开钉钉时恰好停在上次过期的考勤页（显示停留超时弹窗），先退掉再重新进
+        if (DingTalkUi.containsSessionExpiredDialog(service.readAllText()) != null) {
+            dismissSessionExpiredAndLeaveAttendance(ChannelPreference.ACCESSIBILITY_ONLY)
+        }
 
         dismissPopups(service)
 
@@ -1961,6 +2094,10 @@ class PunchEngine(private val context: Context) {
                 log("uiautomator dump 失败")
                 return@repeat
             }
+            if (DingTalkUi.containsSessionExpiredDialog(UiHierarchy.allText(xml)) != null) {
+                dismissSessionExpiredAndLeaveAttendance(ChannelPreference.ROOT_ONLY)
+                return@repeat
+            }
 
             // ---- 优先：消息页顶部「打卡」快捷入口（用户实测的真实路径）----
             val quickNode = UiHierarchy.findNode(xml, DingTalkUi.QUICK_PUNCH)
@@ -2080,6 +2217,11 @@ class PunchEngine(private val context: Context) {
                 }
             }
 
+            if (recoverFromSessionExpiredIfNeeded(pref)) {
+                log("点击阶段处理完停留超时弹窗并已重进考勤页，重试点击")
+                return@repeat
+            }
+
             // 注意：在钉钉 UCWebView（动态时钟每秒刷新）下执行 uiautomator dump 不仅会卡 3 秒超时，
             // 还会通过 UiTestAutomationService 强制解绑并重连 PunchAccessibilityService。
             // 因此只要无障碍在线且能读到当前界面文本，就不再在重试循环里跑 uiautomator dump；
@@ -2147,7 +2289,9 @@ class PunchEngine(private val context: Context) {
         kind: PunchKind,
         scheduledTargetAt: Long,
         earlyWindowMs: Long = 0L,
+        allowAnyEarlyClockIn: Boolean = false,
         allowLate: Boolean = false,
+        pref: ChannelPreference = ChannelPreference.AUTO,
     ): PunchResult? {
         // ---------- 闸门 1：时间窗口 ----------
         val now = System.currentTimeMillis()
@@ -2191,19 +2335,16 @@ class PunchEngine(private val context: Context) {
         // 现在：蓝牙来源（earlyWindowMs > 0）的下界**就是**
         // `target - earlyWindow`，与 BtPunchRule.clockInEarliestAt 同一算式；
         // 非蓝牙来源（earlyWindowMs == 0）完全保持原来的 target-75s 语义。
-        val extendEarly = if (kind == PunchKind.CLOCK_IN) earlyWindowMs else 0L
-        val adjustEarly = { v: TimeWindowVerdict? ->
-            if (v is TimeWindowVerdict.TooEarlyForClockIn && extendEarly > 0L) {
-                val btEarliest = targetAt - extendEarly
-                if (now >= btEarliest) null else v
-            } else {
-                v
-            }
-        }
-
-        // 走唯一实现判定（见 companion 里的 timeWindowVerdict）。
-        // 这里的职责只剩「把判定结果翻译成 PunchResult」。
-        when (val verdict = adjustEarly(timeWindowVerdict(kind, now, targetAt))) {
+        when (
+            val verdict = resolveTimeWindowVerdict(
+                kind = kind,
+                now = now,
+                targetAt = targetAt,
+                earlyWindowMs = earlyWindowMs,
+                allowAnyEarlyClockIn = allowAnyEarlyClockIn,
+                allowLate = allowLate,
+            )
+        ) {
             null -> log("时间窗校验通过（kind=" + kind.name + "）")
 
             is TimeWindowVerdict.Early -> {
@@ -2238,28 +2379,24 @@ class PunchEngine(private val context: Context) {
 
             is TimeWindowVerdict.Late -> {
                 val lateText = PunchSchedule.formatRemainSeconds(verdict.lateSec)
-                if (com.dingdinggo.app.core.LateConfirmRule.isLateAllowedForKind(kind, allowLate)) {
-                    log("用户已确认补打迟到卡，放行迟到边界（已过 " + lateText + "）")
-                } else {
-                    log("拒绝：已超迟到边界 " + lateText + "，避免生成迟到卡")
-                    return PunchResult(
-                        success = false,
-                        stage = PunchStage.CLICK,
-                        message = "已过上班时间 " + lateText +
-                            "（迟到边界 1 分钟，留 5 秒安全余量），为避免迟到记录已跳过。" +
-                            "如需打卡请手动操作。",
-                        trace = trace.toList(),
-                        channelUsed = channelUsed,
-                        abandonedByGate = true,
-                        rejectedLate = true,
-                        lateSeconds = verdict.lateSec,
-                    )
-                }
+                log("拒绝：已超迟到边界 " + lateText + "，避免生成迟到卡")
+                return PunchResult(
+                    success = false,
+                    stage = PunchStage.CLICK,
+                    message = "已过上班时间 " + lateText +
+                        "（迟到边界 1 分钟，留 5 秒安全余量），为避免迟到记录已跳过。" +
+                        "如需打卡请手动操作。",
+                    trace = trace.toList(),
+                    channelUsed = channelUsed,
+                    abandonedByGate = true,
+                    rejectedLate = true,
+                    lateSeconds = verdict.lateSec,
+                )
             }
         }
 
         // ---------- 闸门 2：外勤检查（需要读界面，可能要等） ----------
-        val outdoorVerdict = waitUntilInRange(kind, targetAt, allowLate)
+        val outdoorVerdict = waitUntilInRange(kind, targetAt, allowLate, pref)
         if (outdoorVerdict != null) return outdoorVerdict
 
         // ---------- 闸门 3：等待结束后**必须重新过一遍时间闸门** ----------
@@ -2369,6 +2506,7 @@ class PunchEngine(private val context: Context) {
         kind: PunchKind,
         targetAt: Long,
         allowLate: Boolean = false,
+        pref: ChannelPreference = ChannelPreference.AUTO,
     ): PunchResult? {
         val service = PunchAccessibilityService.get()
         val startedAt = System.currentTimeMillis()
@@ -2390,6 +2528,12 @@ class PunchEngine(private val context: Context) {
             if (blob.isEmpty()) {
                 log("外勤检查：读不到页面文本，按可打处理（由后续步骤兜底）")
                 return null
+            }
+
+            if (DingTalkUi.containsSessionExpiredDialog(blob) != null) {
+                if (recoverFromSessionExpiredIfNeeded(pref)) {
+                    continue
+                }
             }
 
             // 已打卡状态：不需要再打

@@ -1,6 +1,6 @@
 # 钉钉GO · 开发与维护交接文档（v1.0.0）
 
-> 最后更新：2026-11-26 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
+> 最后更新：2026-11-30 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
 > 仓库：`https://github.com/awll514/DingDingGo.git` · 分支：`master` · 包名：`com.dingdinggo.app` · 版本：`1.0.0`（`versionCode = 1`）
 
 ---
@@ -47,6 +47,9 @@
      - 早上首次由定时闹钟、蓝牙或 Wi-Fi 触发且落入迟到区间（超过目标 + 55 秒、3 小时内、今日未打卡且未问过）时，发送高优先级通知（`确认打迟到卡` / `今天不打` + 代码级震动提示音）并在亮屏已解锁时同步弹出 60 秒自动关闭确认窗（锁屏期间触发则在 15 分钟内首次解锁自动补弹；超时严格默认不打卡，且仅放行 `CLOCK_IN`，绝不绕过下班早退红线）；首页手动迟到打卡同步增加明确迟到二次确认。
    - **钉钉「已经打过卡了」弹窗识别与清理（2026-11-26，`DingTalkUi.kt` / `PunchEngine.kt`）**：
      - 新增 `ALREADY_PUNCHED_DIALOG_SIGNALS` 与 `containsAlreadyPunchedDialog()`（覆盖 `你已经打过卡了`、`已经打过卡了，上班时间以最早打卡时间为准` / `下班时间以最晚打卡时间为准`），并在 `isTargetDone()`、`judgeResult()`、`isAttendancePage()`、`waitUntilInRange()` 中按班次归属校验（避免早班弹窗误判为下班已完成/成功），完成后顺手点击「我知道了」关闭弹窗并重新回读状态卡实际打卡时间。
+   - **停留超时弹窗恢复与手动上班卡全时段放行（2026-11-30，`DingTalkUi.kt` / `PunchEngine.kt` / `PunchForegroundService.kt`）**：
+     - 新增 `SESSION_EXPIRED_DIALOG_SIGNALS`（`页面停留时间过长，请退出考勤重新进入`）识别与自动恢复：`isAttendancePage()` 在出现超时弹窗时返回 `false`，并在导航入口、预热等待、外勤等待、按钮点击与结果校验 5 个环节自动点击「确定」/返回退出旧页面并重新进入考勤页。
+     - `PunchForegroundService` 与 `PunchEngine.resolveTimeWindowVerdict()` 放行 `SOURCE_MANUAL` 触发的 `CLOCK_IN` 在任意时间手动打卡（不再因过早被拒）；`CLOCK_OUT` 早退红线（`target + 2s`）与自动闹钟上班卡窗仍严格保持不变。
    - **设置页分组结构（`SettingsScreen.kt`）**：
      - 依次为：自动打卡 → 外观 → 打卡时间 → 蓝牙自动打卡 → 公司 Wi-Fi 自动打卡 → 安全 → 通知 → 打卡日志 → 关于（`版本 1.0.0`）→ **调试（「预览钉钉娘悬浮窗」与「预览迟到确认弹窗」）** → **权限与保活**。
 
@@ -74,7 +77,7 @@
 ## 三、开发、测试与验收命令
 
 ```powershell
-# 1. 运行全部单元测试（23 个测试类 / 201 个用例）
+# 1. 运行全部单元测试（23 个测试类 / 203 个用例）
 #    因 AGP 9.x 下 testDebugUnitTest 存在运行时 classpath 缺陷，统一使用该脚本直跑 JUnitCore
 powershell -ExecutionPolicy Bypass -File run-tests.ps1
 

@@ -215,4 +215,21 @@ class PunchResultJudgeTest {
         // 仅可见弹窗窗口文本时仍能识别为考勤页面
         org.junit.Assert.assertTrue(PunchEngine.isAttendancePage(dialogBlob))
     }
+
+    @Test
+    fun sessionExpiredDialogIsDetectedAndPreventsReadyAttendancePage() {
+        val dialogText = "页面停留时间过长，请退出考勤重新进入 取消 确定"
+        assertNotNull(com.dingdinggo.app.exec.DingTalkUi.containsSessionExpiredDialog(dialogText))
+        assertNotNull(
+            com.dingdinggo.app.exec.DingTalkUi.containsSessionExpiredDialog(
+                "页面停留时间过长,请退出考勤重新进入",
+            ),
+        )
+        org.junit.Assert.assertFalse(
+            "考勤页出现停留超时弹窗时，不能再判为就绪考勤页",
+            PunchEngine.isAttendancePage(
+                "上班09:30 09:28已打卡 下班18:30 18:31已打卡 $dialogText",
+            ),
+        )
+    }
 }

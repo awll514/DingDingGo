@@ -285,6 +285,20 @@ object DingTalkUi {
     )
 
     /**
+     * 钉钉考勤页停留超时弹窗文案（真机截图逐字取证）：
+     *   正文：页面停留时间过长，请退出考勤重新进入
+     *   按钮：取消 / 确定
+     */
+    val SESSION_EXPIRED_DIALOG_SIGNALS = listOf(
+        "页面停留时间过长，请退出考勤重新进入",
+        "页面停留时间过长",
+        "请退出考勤重新进入",
+    )
+
+    /** 超时弹窗的确认退出按钮（仅在命中 SESSION_EXPIRED_DIALOG_SIGNALS 时点击，绝不盲点全局"确定"） */
+    val SESSION_EXPIRED_CONFIRM = listOf("确定")
+
+    /**
      * 触发"点了但没跳转"误判的元素。
      *
      * 这些文本出现过就说明我们在错的地方（比如消息列表、汇报页）。
@@ -347,6 +361,15 @@ object DingTalkUi {
         ALREADY_PUNCHED_DIALOG_SIGNALS.firstOrNull { normalized.contains(it) }?.let { return it }
         val compact = normalized.replace(Regex("\\s+"), "")
         return ALREADY_PUNCHED_DIALOG_SIGNALS.firstOrNull { compact.contains(it) }
+    }
+
+    /** 是否命中钉钉「页面停留时间过长，请退出考勤重新进入」超时弹窗 */
+    fun containsSessionExpiredDialog(text: String): String? {
+        if (text.isEmpty()) return null
+        val normalized = text.replace(',', '，')
+        SESSION_EXPIRED_DIALOG_SIGNALS.firstOrNull { normalized.contains(it) }?.let { return it }
+        val compact = normalized.replace(Regex("\\s+"), "")
+        return SESSION_EXPIRED_DIALOG_SIGNALS.firstOrNull { compact.contains(it) }
     }
 
     /** 是否命中失败信号 */
