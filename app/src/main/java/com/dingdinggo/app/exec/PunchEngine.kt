@@ -194,7 +194,7 @@ class PunchEngine(private val context: Context) {
                 ) {
                     val tailEnd = minOf(blob.length, otherIdx + otherKey.length + 120)
                     val tokens = findOrderedStatusTokens(blob.substring(otherIdx + otherKey.length, tailEnd))
-                    if (tokens.size >= 2) {
+                    if (tokens.size >= 2 || (tokens.size == 1 && kind == PunchKind.CLOCK_IN)) {
                         if (tokens[0]) return true
                         from = otherIdx + otherKey.length
                         continue
@@ -226,7 +226,8 @@ class PunchEngine(private val context: Context) {
             val timeText: String?,
         )
 
-        private val TIME_AT_END_REGEX = Regex("([01]?\\d|2[0-3]):([0-5]\\d)(?::([0-5]\\d))?\\s*$")
+        private val TIME_AT_END_REGEX =
+            Regex("([01]?\\d|2[0-3]):([0-5]\\d)(?::([0-5]\\d))?(?:\\s*(?:正常|极速|蓝牙))?\\s*$")
         private val TIME_AT_START_REGEX = Regex(
             "^\\s*[:：]?\\s*([01]?\\d|2[0-3]):([0-5]\\d)(?::([0-5]\\d))?" +
                 "(?!\\s*(?:未打卡|尚未打卡|已打卡|已签到|上班|下班))"
@@ -237,10 +238,72 @@ class PunchEngine(private val context: Context) {
         )
         private val BANNER_TIME_AFTER_REGEX = Regex(
             "(?:上班极速打卡|下班极速打卡|极速上班打卡|极速下班打卡|极速打卡[·•.\\s]*(?:已?成功|已完成)|" +
-                "已为您(?:极速|成功)?打卡|上班打卡[·•.\\s]*已?成功|下班打卡[·•.\\s]*已?成功|打卡时间|已打卡)" +
+                "已为您(?:极速|成功)?打卡|上班打卡[·•.\\s]*已?成功|下班打卡[·•.\\s]*已?成功|" +
+                "打卡[·•.\\s]*(?:已?成功|已完成)|打卡时间|已打卡)" +
                 "\\s*[:：\\s]*(?:[^\\d\\n]{0,8}\\s*)?([01]?\\d|2[0-3]):([0-5]\\d)(?::([0-5]\\d))?" +
                 "(?!\\s*(?:未打卡|尚未打卡))"
         )
+
+        /** 实时极速打卡事件匹配结果（不依赖 Android/协程，供 JVM 单测直接覆盖） */
+        internal data class LiveFastPunchMatch(
+            val evidence: String,
+            val extractedTime: ExtractedPunchTime,
+        )
+
+        /**
+         * 从无障碍高价值信号缓存（系统通知、顶部横幅等）实时识别极速打卡成功与真实时间。
+         *
+         * 约束：
+         * - 任意一条信号命中失败文案即拒绝；
+         * - 下班卡在配置下班红线（target + 2s）前绝不提前放行；
+         * - 逆序优先最新一条，且解析出的打卡时间必须落在近期时效窗口内（默认过去 3 分钟至未来 2 分钟），
+         *   防止下午误认上午旧通知。
+         */
+        internal fun matchLiveFastPunchEvent(
+            signalLines: List<String>,
+            kind: PunchKind,
+            nowMillis: Long,
+            targetAt: Long = 0L,
+            maxAgeMs: Long = 3 * 60_000L,
+            maxFutureMs: Long = 2 * 60_000L,
+        ): LiveFastPunchMatch? {
+            if (signalLines.isEmpty()) return null
+            if (signalLines.any { DingTalkUi.containsFailure(it) != null }) return null
+            if (kind == PunchKind.CLOCK_OUT && targetAt > 0L && nowMillis < clockOutEarliestAt(targetAt)) {
+                return null
+            }
+
+            for (i in signalLines.indices.reversed()) {
+                val line = signalLines[i]
+                if (line.isBlank()) continue
+                val signal = DingTalkUi.containsSuccess(line) ?: continue
+                if (!successMatchesKind(signal, line, kind)) continue
+
+                val extracted = extractActualPunchTime(
+                    blob = line,
+                    lines = listOf(line),
+                    kind = kind,
+                    referenceMillis = nowMillis,
+                ) ?: continue
+
+                val age = nowMillis - extracted.millis
+                if (age in -maxFutureMs..maxAgeMs) {
+                    return LiveFastPunchMatch(
+                        evidence = "钉钉实时反馈（" + signal + "）",
+                        extractedTime = extracted,
+                    )
+                }
+            }
+            return null
+        }
+
+        /** 判断当前界面文本是否表明钉钉已离开启动页、进入可操作主界面/考勤页 */
+        internal fun isDingTalkUiReady(text: String): Boolean {
+            if (text.isBlank()) return false
+            if (isAttendancePage(text)) return true
+            if (DingTalkUi.containsSessionExpiredDialog(text) != null) return true
+            return text.contains("工作台") || text.contains("打卡") || text.contains("消息")
+        }
 
         /**
          * 从钉钉考勤页或极速打卡顶部横幅中提取本次打卡的**真实时间**（纯函数）。
@@ -343,7 +406,7 @@ class PunchEngine(private val context: Context) {
                 ) {
                     val tailEnd = minOf(blob.length, otherIdx + otherKey.length + 120)
                     val hits = findOrderedStatusHits(blob.substring(otherIdx + otherKey.length, tailEnd))
-                    if (hits.size >= 2) {
+                    if (hits.size >= 2 || (hits.size == 1 && kind == PunchKind.CLOCK_IN)) {
                         if (hits[0].done && hits[0].timeText != null) return hits[0].timeText
                         from = otherIdx + otherKey.length
                         continue
@@ -652,11 +715,20 @@ class PunchEngine(private val context: Context) {
         /** 每步最多重试次数（需求 F3.5） */
         private const val MAX_RETRY = 3
 
-        /** 启动钉钉后等待就绪的最短时间（需求 F3.4：>= 8 秒） */
-        private const val DINGTALK_WARMUP_MS = 8_000L
+        /** 无障碍离线时降级等待钉钉渲染的最短时间 */
+        private const val ROOT_FALLBACK_WARMUP_MS = 2_500L
 
         /** 轮询界面就绪的最长时间 */
         private const val DINGTALK_READY_TIMEOUT_MS = 20_000L
+
+        /** 点击打卡按钮后等待结果反馈的最长时间 */
+        private const val VERIFY_TIMEOUT_MS = 9_000L
+
+        /** 提取真实打卡时间缺失时的最大事件驱动重试窗口 */
+        private const val ACTUAL_TIME_RETRY_MS = 600L
+
+        /** 单次事件驱动等待唤醒的上限 */
+        private const val LIVE_EVENT_MAX_WAIT_MS = 80L
 
         /** 单步操作的默认超时 */
         private const val STEP_TIMEOUT_MS = 6_000L
@@ -886,6 +958,12 @@ class PunchEngine(private val context: Context) {
         data class Late(val lateSec: Long) : TimeWindowVerdict
     }
 
+    /** 结果确认返回对象：携带判定证据与当轮已采集的快照，避免重复遍历无障碍树 */
+    private data class VerifiedOutcome(
+        val evidence: String,
+        val snapshot: PunchAccessibilityService.ScreenSnapshot?,
+    )
+
     private val trace = mutableListOf<String>()
     private var channelUsed = "none"
 
@@ -998,16 +1076,9 @@ class PunchEngine(private val context: Context) {
         // 登记唤醒锁，供外勤等待等长循环续期（见 currentWakeLock 注释）。
         currentWakeLock = wakeLock
 
-        // 【关键】清空无障碍服务的文本缓存。
-        //
-        // 这个缓存是跨次保留的环形队列（32 条）。如果不在这里清空，
-        // 上一次打卡留下的"打卡成功"会留在 blob 里 —— 于是本次哪怕
-        // 点击完全失败，verifyResult 在第一次 delay(1500) 后就会读到
-        // 上一次的成功文案并判定成功。
-        //
-        // 那会直接违反验收标准 3（必须以界面真实反馈为依据），
-        // 而且是最坏的一种 bug：不是漏打卡，而是**打了没打成都报成功**。
-        PunchAccessibilityService.get()?.resetTextHistory()
+        // 【关键】开启本次打卡执行会话：清空历史事件并激活无障碍事件实时监听与唤醒。
+        // 非会话期间 activeMonitoring=false，确保后台零消耗。
+        PunchAccessibilityService.get()?.beginPunchSession()
 
         val pref = AppConfig.channel.value
 
@@ -1019,6 +1090,7 @@ class PunchEngine(private val context: Context) {
         val skippedKey = AppConfig.skippedDateKey
         val nowKey = PunchSchedule.dateKey(System.currentTimeMillis())
         if (kind != PunchKind.MANUAL && skippedKey != 0 && skippedKey == nowKey) {
+            PunchAccessibilityService.get()?.endPunchSession()
             log("用户已跳过 " + skippedKey + "，本时段不执行")
             return PunchResult(
                 success = false,
@@ -1094,28 +1166,24 @@ class PunchEngine(private val context: Context) {
             )
 
             // ---- 4. 启动钉钉 ----
-            if (!launchDingTalk()) {
+            if (!launchDingTalk(kind, targetAt)) {
                 return fail(PunchStage.LAUNCH, "钉钉启动失败或未安装")
             }
+
+            // 钉钉刚拉起时可能已瞬间完成极速打卡并弹出横幅/工作通知：先秒认，不再盲进 WebView 干等
+            tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
 
             // ---- 5. 进入考勤页 ----
             val navOk = navigateToAttendance(pref)
             if (!navOk) {
+                tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
                 return fail(PunchStage.NAVIGATE, "无法进入考勤打卡页")
             }
 
-            // ---- 5.4 预热：停在考勤页等目标时刻 ----
-            //
-            // 走到这里说明"点亮 / 解锁 / 拉起钉钉 / 进入考勤页"都完成了，
-            // 现在离 target 可能还有几十秒。**先不判闸门**——
-            // 闸门要看时间，提前判必然被判成"距上班时间还有 N 秒"而放弃。
-            //
-            // 这段时间里只做两件事：
-            //   1. 每秒醒一次检查取消（用户可能点了暂停/取消）；
-            //   2. 到点（或已在窗口内）立刻放行。
-            //
-            // 同时守住一条：**绝不在 target 之前点击**。
+            // ---- 5.4 预热：停在考勤页等目标时刻（同步监听极速打卡与状态变化，已打完即秒结） ----
             if (holdUntilTarget && targetAt > 0L) {
+                tryFinishAlreadyDoneOrFastPunch(kind, targetAt)?.let { return it }
+
                 // 下班卡安全闸门要求不早于 clockOutEarliestAt(targetAt)（即 targetAt + 2 秒）；
                 // 若只等到 targetAt 就放行，紧接着就会被 checkSafetyGate 误拒 1 秒（#31 真机复现）。
                 val releaseAt = if (kind == PunchKind.CLOCK_OUT) {
@@ -1126,18 +1194,30 @@ class PunchEngine(private val context: Context) {
                 val waitMs = releaseAt - System.currentTimeMillis()
                 if (waitMs > 0L) {
                     log("预热完成，停在考勤页等待目标时刻（还有 " + (waitMs / 1000L) + " 秒）")
-                    // 分段等待，保证暂停/取消能立刻生效；同时每 5 秒检测一次停留超时弹窗并主动刷新页面
-                    var remaining = waitMs
-                    var waitedLoops = 0
-                    while (remaining > 0) {
-                        val slice = minOf(remaining, 1_000L)
-                        delay(slice)
-                        remaining -= slice
-                        waitedLoops++
+                    val service = PunchAccessibilityService.get()
+                    var lastExpiredCheckAt = System.currentTimeMillis()
+                    while (true) {
+                        val now = System.currentTimeMillis()
+                        val remaining = releaseAt - now
+                        if (remaining <= 0L) break
+
+                        val seenVersion = service?.currentEventVersion() ?: 0L
+                        awaitNextUiCheck(
+                            service = service,
+                            seenVersion = seenVersion,
+                            maxWaitMs = minOf(remaining, 1_000L),
+                            minSpacingMs = 50L,
+                        )
                         currentCoroutineContext().ensureActive()
-                        if (remaining > 5_000L && waitedLoops % 5 == 0) {
+
+                        tryFinishAlreadyDoneOrFastPunch(kind, targetAt)?.let { return it }
+
+                        val afterNow = System.currentTimeMillis()
+                        val afterRemaining = releaseAt - afterNow
+                        if (afterRemaining > 5_000L && afterNow - lastExpiredCheckAt >= 5_000L) {
+                            lastExpiredCheckAt = afterNow
                             if (recoverFromSessionExpiredIfNeeded(pref)) {
-                                remaining = (releaseAt - System.currentTimeMillis()).coerceAtLeast(0L)
+                                tryFinishAlreadyDoneOrFastPunch(kind, targetAt)?.let { return it }
                             }
                         }
                     }
@@ -1159,7 +1239,7 @@ class PunchEngine(private val context: Context) {
                             if (rewakeLock != null && rewakeLock.isHeld) rewakeLock.release()
                         }
                     }
-                    if (!launchDingTalk()) {
+                    if (!launchDingTalk(kind, targetAt)) {
                         return fail(PunchStage.LAUNCH, "预热恢复后钉钉切回失败")
                     }
                 }
@@ -1181,38 +1261,22 @@ class PunchEngine(private val context: Context) {
                 return guard
             }
 
-            // ---- 5.9 记录点击前的基线状态 ----
-            //
-            // 【极速打卡】钉钉自带"极速打卡"：进入考勤页时它可能**已经自己打好了**，
-            // 页面上直接显示"09:30已打卡"，根本没有可点的按钮，也不需要我们点。
-            //
-            // 这种情况下：
-            //   · clickPunchButton 找不到按钮 → 直接判失败（误报）
-            //   · 或者找到了按钮点下去 → 钉钉提示已打卡，但 verifyResult 只认
-            //     "打卡成功"四个字，仍然读不到 → 还是误报失败
-            //
-            // 所以必须在点击**之前**记下目标时段是否已完成，
-            // 之后用它判断"是不是本来就是好的"。
-            val alreadyDoneBefore = readTargetDoneState(kind)
+            // ---- 5.9 单次快照读取基线与极速打卡实时信号 ----
+            tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
+
+            val service = PunchAccessibilityService.get()
+            val baselineSnap = service?.captureSnapshot()
+            val alreadyDoneBefore = if (baselineSnap != null) {
+                isTargetDone(baselineSnap, kind)
+            } else {
+                readTargetDoneState(kind)
+            }
             log("点击前基线：目标时段已打卡=" + alreadyDoneBefore)
 
             // ---- 5.95 极速打卡：进页面时就已打好，绝不能再去点 ----
-            //
-            // ## 这是真机上真实发生的情况（用户明确反馈）
-            //
-            // 钉钉自带「极速打卡」：进入考勤页的瞬间它就自己把卡打完了，
-            // 页面上显示「已打卡」+ 打卡时间，**没有可点的按钮**。
-            //
-            // 旧代码把这一步放在点击**之后**：先 clickPunchButton（点了个空），
-            // 再判断 !clicked && alreadyDoneBefore。顺序颠倒带来两个后果：
-            //   1. 明明已经打好了，还要去点一下 —— 点到的可能是状态卡或记录入口；
-            //   2. 判断完又不 return，继续走 verifyResult 等"打卡成功"四个字，
-            //      而极速打卡根本不会弹那个卡片 → 判失败（正是用户看到的现象）。
-            //
-            // 正确顺序：先看基线 → 已完成就直接收工 → 否则才点。
             if (alreadyDoneBefore) {
                 ControlHudOverlay.hide()
-                val actual = extractActualTimeWithPopupCleanup(kind)
+                val actual = extractActualTimeWithPopupCleanup(kind, initialSnapshot = baselineSnap)
                 val evidence = "极速打卡（无需点击）：进入考勤页时目标时段已是已打卡状态"
                 log("判定成功，依据: " + evidence + (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
                 return PunchResult(
@@ -1231,16 +1295,25 @@ class PunchEngine(private val context: Context) {
             val clicked = clickPunchButton(kind, pref, alreadyDoneBefore)
 
             if (!clicked) {
-                // 点不到按钮时轮询检测：覆盖基线后极速打卡抢先完成、两条顶部横幅覆写消退或 H5 状态延迟刷新
+                // 点不到按钮时事件驱动短窗口检测：覆盖基线后极速打卡抢先完成、两条顶部横幅覆写或 H5 状态刷新
                 var fastEvidence: String? = null
-                for (pollIdx in 0..2) {
-                    fastEvidence = checkQuickPunchOrDone(kind, alreadyDoneBefore)
+                var fastSnap: PunchAccessibilityService.ScreenSnapshot? = null
+                val deadline = System.currentTimeMillis() + 1_500L
+                while (true) {
+                    tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
+                    val currentSvc = PunchAccessibilityService.get()
+                    val seenVersion = currentSvc?.currentEventVersion() ?: 0L
+                    val snap = currentSvc?.captureSnapshot()
+                    fastSnap = snap
+                    fastEvidence = checkQuickPunchOrDone(kind, alreadyDoneBefore, snap)
                     if (fastEvidence != null) break
-                    if (pollIdx < 2) delay(700)
+                    val remain = deadline - System.currentTimeMillis()
+                    if (remain <= 0L) break
+                    awaitNextUiCheck(currentSvc, seenVersion, minOf(remain, LIVE_EVENT_MAX_WAIT_MS))
                 }
                 if (fastEvidence != null) {
                     ControlHudOverlay.hide()
-                    val actual = extractActualTimeWithPopupCleanup(kind)
+                    val actual = extractActualTimeWithPopupCleanup(kind, initialSnapshot = fastSnap)
                     val evidence = "点击阶段检测到打卡已完成（" + fastEvidence + "）"
                     log("判定成功，依据: " + evidence + (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
                     return PunchResult(
@@ -1257,13 +1330,18 @@ class PunchEngine(private val context: Context) {
                 return fail(PunchStage.CLICK, "未找到打卡按钮或点击无效")
             }
 
-            // ---- 7. 确认结果（唯一成功依据） ----
-            var verdict = verifyResult(kind, alreadyDoneBefore)
-            if (verdict == null && recoverFromSessionExpiredIfNeeded(pref)) {
+            // ---- 7. 确认结果（事件驱动，唯一成功依据） ----
+            var verified = verifyResult(kind, alreadyDoneBefore)
+            if (verified == null && recoverFromSessionExpiredIfNeeded(pref)) {
                 log("校验阶段检测到停留超时弹窗并已重新进入考勤页，补做状态检查与重试")
-                val recoveredDone = readTargetDoneState(kind)
+                val recoveredSnap = PunchAccessibilityService.get()?.captureSnapshot()
+                val recoveredDone = if (recoveredSnap != null) {
+                    isTargetDone(recoveredSnap, kind)
+                } else {
+                    readTargetDoneState(kind)
+                }
                 if (recoveredDone && !alreadyDoneBefore) {
-                    verdict = "退出重进考勤页后状态卡显示已打卡"
+                    verified = VerifiedOutcome("退出重进考勤页后状态卡显示已打卡", recoveredSnap)
                 } else if (!recoveredDone) {
                     val retryGuard = checkSafetyGate(
                         kind = kind,
@@ -1275,14 +1353,15 @@ class PunchEngine(private val context: Context) {
                     )
                     if (retryGuard != null) return retryGuard
                     val reClicked = clickPunchButton(kind, pref, alreadyDoneBefore)
-                    verdict = if (reClicked) {
+                    verified = if (reClicked) {
                         verifyResult(kind, alreadyDoneBefore)
                     } else {
-                        checkQuickPunchOrDone(kind, alreadyDoneBefore)
+                        val s = PunchAccessibilityService.get()?.captureSnapshot()
+                        checkQuickPunchOrDone(kind, alreadyDoneBefore, s)?.let { VerifiedOutcome(it, s) }
                     }
                 }
             }
-            if (verdict == null) {
+            if (verified == null) {
                 return fail(
                     PunchStage.VERIFY,
                     "未从钉钉界面读到成功反馈，按失败处理",
@@ -1290,30 +1369,19 @@ class PunchEngine(private val context: Context) {
             }
 
             ControlHudOverlay.hide()
-            val actual = extractActualTimeWithPopupCleanup(kind)
-            log("判定成功，依据: " + verdict + (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
+            val actual = extractActualTimeWithPopupCleanup(kind, initialSnapshot = verified.snapshot)
+            log("判定成功，依据: " + verified.evidence + (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
             return PunchResult(
                 success = true,
                 stage = PunchStage.FINISH,
                 message = "打卡成功",
-                evidence = verdict,
+                evidence = verified.evidence,
                 trace = trace.toList(),
                 channelUsed = channelUsed,
                 actualAt = actual?.millis ?: 0L,
                 actualTimeText = actual?.displayText,
             )
         } catch (c: CancellationException) {
-            // 【关键】取消必须原样抛出去，绝不能转成 PunchResult。
-            //
-            // 之前这里是 catch (Throwable)，CancellationException 也被吞成一个
-            // "success=false" 的普通结果。后果是：
-            //   用户点悬浮窗「暂停」→ job.cancel() → 本函数"正常返回" →
-            //   PunchForegroundService 的 finally 里 paused==true 就不 cleanup、
-            //   不 stopSelf，running 永远是 true。此后 FIRE 闹钟走进
-            //   "已有执行在进行" 分支直接 return —— **当天再也打不了卡**，
-            //   并且唤醒锁一直挂到 5 分钟超时。
-            //
-            // 协程取消是控制流，不是业务失败。这里只做资源清理然后 rethrow。
             // 协程取消是控制流，不是业务失败。暂停态下保留悬浮条让用户点「▶」或「X」。
             if (!ControlHudOverlay.isPausedState()) {
                 ControlHudOverlay.hide()
@@ -1333,6 +1401,8 @@ class PunchEngine(private val context: Context) {
                 trace = trace.toList(),
                 channelUsed = channelUsed,
             )
+        } finally {
+            PunchAccessibilityService.get()?.endPunchSession()
         }
     }
 
@@ -1367,13 +1437,147 @@ class PunchEngine(private val context: Context) {
         }
     }.getOrNull()
 
-    /** 提取真实打卡时间，并在存在「已经打过卡了」弹窗时顺手关闭，便于读取底层状态卡并保持界面干净 */
-    private suspend fun extractActualTimeWithPopupCleanup(kind: PunchKind): ExtractedPunchTime? {
-        var actual = extractLiveActualTime(kind)
-        if (DingTalkUi.containsAlreadyPunchedDialog(readCurrentPageText()) != null) {
-            runCatching { PunchAccessibilityService.get()?.let { dismissPopups(it) } }
+    /** 从单遍快照判定目标班次是否已打卡（零额外无障碍树遍历） */
+    private fun isTargetDone(
+        snapshot: PunchAccessibilityService.ScreenSnapshot,
+        kind: PunchKind,
+    ): Boolean {
+        if (snapshot.lines.any { targetAlreadyDone(it, kind) }) return true
+        if (snapshot.fullText.isEmpty()) return false
+        return targetAlreadyDone(snapshot.fullText, kind)
+    }
+
+    /** 从单遍快照提取真实打卡时间（零额外无障碍树遍历） */
+    private fun extractActualTimeFromSnapshot(
+        snapshot: PunchAccessibilityService.ScreenSnapshot,
+        kind: PunchKind,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): ExtractedPunchTime? {
+        val blob = buildString {
+            if (snapshot.signalLines.isNotEmpty()) append(snapshot.signalLines.joinToString("\n")).append('\n')
+            if (snapshot.recentLines.isNotEmpty()) append(snapshot.recentLines.joinToString("\n")).append('\n')
+            if (snapshot.fullText.isNotEmpty()) append(snapshot.fullText)
+        }
+        return extractActualPunchTime(
+            blob = blob,
+            lines = snapshot.lines + snapshot.recentLines + snapshot.signalLines,
+            kind = kind,
+            referenceMillis = nowMillis,
+        )
+    }
+
+    /** 尝试直接从高价值实时信号缓存（极速打卡横幅/工作通知）秒级结案 */
+    private fun tryFinishFromLiveFastPunch(kind: PunchKind, targetAt: Long): PunchResult? {
+        val service = PunchAccessibilityService.get() ?: return null
+        val signals = service.signalTextLines()
+        val now = System.currentTimeMillis()
+        val match = matchLiveFastPunchEvent(
+            signalLines = signals,
+            kind = kind,
+            nowMillis = now,
+            targetAt = targetAt,
+        ) ?: return null
+
+        channelUsed = "accessibility"
+        ControlHudOverlay.hide()
+        log("实时极速打卡秒认成功，依据: " + match.evidence + "（真实时间=" + match.extractedTime.displayText + "）")
+        return PunchResult(
+            success = true,
+            stage = PunchStage.FINISH,
+            message = "该时段已完成打卡（钉钉极速打卡）",
+            evidence = match.evidence,
+            trace = trace.toList(),
+            channelUsed = channelUsed,
+            actualAt = match.extractedTime.millis,
+            actualTimeText = match.extractedTime.displayText,
+        )
+    }
+
+    /** 检查实时极速打卡或考勤页目标班次已完成态（若已打完且满足时间红线则立即结案，绝不提前点击） */
+    private suspend fun tryFinishAlreadyDoneOrFastPunch(
+        kind: PunchKind,
+        targetAt: Long,
+        snapshot: PunchAccessibilityService.ScreenSnapshot? = null,
+    ): PunchResult? {
+        tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
+        if (kind == PunchKind.MANUAL) return null
+        if (kind == PunchKind.CLOCK_OUT && targetAt > 0L && System.currentTimeMillis() < clockOutEarliestAt(targetAt)) {
+            return null
+        }
+
+        val service = PunchAccessibilityService.get()
+        val snap = snapshot ?: service?.captureSnapshot()
+        val done = if (snap != null) isTargetDone(snap, kind) else false
+        if (!done) return null
+
+        ControlHudOverlay.hide()
+        val actual = extractActualTimeWithPopupCleanup(kind, initialSnapshot = snap)
+        val evidence = "极速打卡/状态卡已打卡（无需等待到点点击）"
+        log("判定成功，依据: " + evidence + (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
+        return PunchResult(
+            success = true,
+            stage = PunchStage.FINISH,
+            message = "该时段已完成打卡（钉钉极速打卡）",
+            evidence = evidence,
+            trace = trace.toList(),
+            channelUsed = channelUsed,
+            actualAt = actual?.millis ?: 0L,
+            actualTimeText = actual?.displayText,
+        )
+    }
+
+    /** 事件驱动等待下一次 UI 检查，带最小节流间隔避免突发事件自旋 */
+    private suspend fun awaitNextUiCheck(
+        service: PunchAccessibilityService?,
+        seenVersion: Long,
+        maxWaitMs: Long,
+        minSpacingMs: Long = 35L,
+    ) {
+        if (maxWaitMs <= 0L) return
+        if (service == null) {
+            delay(maxWaitMs)
+            return
+        }
+        val t0 = System.currentTimeMillis()
+        service.awaitUiUpdateSince(seenVersion, maxWaitMs)
+        val elapsed = System.currentTimeMillis() - t0
+        val pad = minSpacingMs - elapsed
+        if (pad > 0L) {
+            delay(minOf(pad, maxWaitMs))
+        }
+    }
+
+    /** 提取真实打卡时间，优先复用当轮快照；如被「已经打过卡了」弹窗遮挡则关闭后重读并短重试 */
+    private suspend fun extractActualTimeWithPopupCleanup(
+        kind: PunchKind,
+        initialSnapshot: PunchAccessibilityService.ScreenSnapshot? = null,
+    ): ExtractedPunchTime? {
+        val service = PunchAccessibilityService.get()
+        val now = System.currentTimeMillis()
+        var actual = if (initialSnapshot != null) {
+            extractActualTimeFromSnapshot(initialSnapshot, kind, now)
+        } else {
+            extractLiveActualTime(kind)
+        }
+
+        val currentText = initialSnapshot?.fullText ?: readCurrentPageText()
+        if (DingTalkUi.containsAlreadyPunchedDialog(currentText) != null) {
+            runCatching { service?.let { dismissPopups(it) } }
             if (actual == null) {
                 actual = extractLiveActualTime(kind)
+            }
+        }
+
+        if (actual == null && service != null) {
+            val deadline = System.currentTimeMillis() + ACTUAL_TIME_RETRY_MS
+            while (System.currentTimeMillis() < deadline) {
+                val seenVersion = service.currentEventVersion()
+                val remain = deadline - System.currentTimeMillis()
+                if (remain <= 0L) break
+                awaitNextUiCheck(service, seenVersion, minOf(remain, LIVE_EVENT_MAX_WAIT_MS))
+                val snap = service.captureSnapshot()
+                actual = extractActualTimeFromSnapshot(snap, kind)
+                if (actual != null) break
             }
         }
         return actual
@@ -1382,15 +1586,13 @@ class PunchEngine(private val context: Context) {
     /** 从当前考勤页及最近横幅事件缓存里提取本次打卡的真实时间戳 */
     private fun extractLiveActualTime(kind: PunchKind): ExtractedPunchTime? {
         val service = PunchAccessibilityService.get()
-        val pageLines = service?.readTextLines().orEmpty()
-        val recentLines = service?.recentTextLines().orEmpty()
-        val blob = buildString {
-            if (recentLines.isNotEmpty()) append(recentLines.joinToString("\n")).append('\n')
-            append(readCurrentPageText())
+        if (service != null) {
+            return extractActualTimeFromSnapshot(service.captureSnapshot(), kind)
         }
+        val blob = readCurrentPageText()
         return extractActualPunchTime(
             blob = blob,
-            lines = pageLines + recentLines,
+            lines = emptyList(),
             kind = kind,
             referenceMillis = System.currentTimeMillis(),
         )
@@ -1758,8 +1960,12 @@ class PunchEngine(private val context: Context) {
         return allClicked
     }
 
-    /** 启动钉钉并等待工作台就绪 */
-    private suspend fun launchDingTalk(): Boolean {
+    /** 启动钉钉并事件驱动等待主界面/考勤页或极速打卡信号就绪（无障碍在线时跳过无谓 8 秒硬等） */
+    private suspend fun launchDingTalk(
+        kind: PunchKind = PunchKind.MANUAL,
+        targetAt: Long = 0L,
+    ): Boolean {
+        val t0 = System.currentTimeMillis()
         log("启动钉钉")
         val started = if (RootShell.isAvailable()) {
             channelUsed = "root"
@@ -1772,17 +1978,47 @@ class PunchEngine(private val context: Context) {
             log("启动命令未成功返回")
         }
 
-        // 至少等待 8 秒（需求明确规定）
-        delay(DINGTALK_WARMUP_MS)
-
-        // 轮询等待钉钉界面出现
-        val ok = waitUntil(DINGTALK_READY_TIMEOUT_MS) {
-            val service = PunchAccessibilityService.get()
-            val pkg = service?.foregroundPackage() ?: RootShell.currentPackage()
-            pkg == DingTalkUi.PACKAGE
+        val service = PunchAccessibilityService.get()
+        if (service != null) {
+            val deadline = t0 + DINGTALK_READY_TIMEOUT_MS
+            while (System.currentTimeMillis() < deadline) {
+                if (matchLiveFastPunchEvent(
+                        signalLines = service.signalTextLines(),
+                        kind = kind,
+                        nowMillis = System.currentTimeMillis(),
+                        targetAt = targetAt,
+                    ) != null
+                ) {
+                    log("钉钉启动阶段检测到实时极速打卡信号（耗时 " + (System.currentTimeMillis() - t0) + "ms）")
+                    return true
+                }
+                val seenVersion = service.currentEventVersion()
+                if (service.hasDingTalkWindow()) {
+                    val text = service.readAllText()
+                    if (isDingTalkUiReady(text)) {
+                        log("钉钉界面就绪（耗时 " + (System.currentTimeMillis() - t0) + "ms）")
+                        return true
+                    }
+                }
+                val remain = deadline - System.currentTimeMillis()
+                if (remain <= 0L) break
+                awaitNextUiCheck(service, seenVersion, minOf(remain, LIVE_EVENT_MAX_WAIT_MS))
+            }
+            val fallbackReady = service.hasDingTalkWindow()
+            log("钉钉前台就绪(a11y超时)=" + fallbackReady + " 耗时=" + (System.currentTimeMillis() - t0) + "ms")
+            return fallbackReady
         }
-        log("钉钉前台就绪=" + ok)
-        return ok
+
+        // 无障碍离线时退化为 root 包名轮询 + 最少 ROOT_FALLBACK_WARMUP_MS 渲染稳定等待
+        val appeared = waitUntil(DINGTALK_READY_TIMEOUT_MS) {
+            RootShell.currentPackage() == DingTalkUi.PACKAGE
+        }
+        val elapsed = System.currentTimeMillis() - t0
+        if (appeared && elapsed < ROOT_FALLBACK_WARMUP_MS) {
+            delay(ROOT_FALLBACK_WARMUP_MS - elapsed)
+        }
+        log("钉钉前台就绪(root降级)=" + appeared + " 耗时=" + (System.currentTimeMillis() - t0) + "ms")
+        return appeared
     }
 
     private fun startViaIntent(): Boolean = runCatching {
@@ -1946,11 +2182,22 @@ class PunchEngine(private val context: Context) {
         }
         log("顶部快捷入口：已点击「打卡」，等待进入考勤页")
 
-        val entered = waitUntil(15_000L) {
-            looksLikeAttendancePage(service.readAllText())
+        val t0 = System.currentTimeMillis()
+        val deadline = t0 + 15_000L
+        var entered = false
+        while (System.currentTimeMillis() < deadline) {
+            val seenVersion = service.currentEventVersion()
+            val nowText = service.readAllText()
+            if (looksLikeAttendancePage(nowText)) {
+                entered = true
+                break
+            }
+            val remain = deadline - System.currentTimeMillis()
+            if (remain <= 0L) break
+            awaitNextUiCheck(service, seenVersion, minOf(remain, LIVE_EVENT_MAX_WAIT_MS))
         }
         if (entered) {
-            log("顶部快捷入口：已进入考勤页")
+            log("顶部快捷入口：已进入考勤页（耗时 " + (System.currentTimeMillis() - t0) + "ms）")
         } else {
             log("顶部快捷入口：点击后未进入考勤页")
         }
@@ -1986,10 +2233,21 @@ class PunchEngine(private val context: Context) {
         }
         log(label + "：已点击，等待页面变化")
 
-        // 轮询等页面变化
-        val changed = waitUntil(6_000L) {
+        // 事件驱动等待页面变化
+        val deadline = System.currentTimeMillis() + 6_000L
+        var after = ""
+        var changed = false
+        while (System.currentTimeMillis() < deadline) {
+            val seenVersion = service.currentEventVersion()
             val now = service.readAllText()
-            now.isNotEmpty() && now != before
+            if (now.isNotEmpty() && now != before) {
+                after = now
+                changed = true
+                break
+            }
+            val remain = deadline - System.currentTimeMillis()
+            if (remain <= 0L) break
+            awaitNextUiCheck(service, seenVersion, minOf(remain, LIVE_EVENT_MAX_WAIT_MS))
         }
 
         if (!changed) {
@@ -1998,11 +2256,10 @@ class PunchEngine(private val context: Context) {
         }
 
         // 校验是不是跳到了错误页面（比如汇报工作）
-        val after = service.readAllText()
         if (checkWrongPage && DingTalkUi.looksLikeWrongPage(after) && !looksLikeAttendancePage(after)) {
             log(label + "：跳到了错误页面，返回重试")
             service.pressBack()
-            delay(1000)
+            delay(600)
             return false
         }
 
@@ -2011,31 +2268,24 @@ class PunchEngine(private val context: Context) {
     }
 
     /**
-     * 读取"目标时段是否已完成打卡"。
-     *
-     * 和 [targetAlreadyDone] 的区别：这个会自己读取页面文本，
-     * 并且把"读不到页面"当作"未完成"（保守），避免把读失败误判成已完成。
+     * 读取"目标时段是否已完成打卡"（优先单遍快照）。
      */
     private fun readTargetDoneState(kind: PunchKind): Boolean {
-        val text = runCatching { readCurrentPageText() }.getOrNull().orEmpty()
-        val lines = runCatching { PunchAccessibilityService.get()?.readTextLines() }.getOrNull().orEmpty()
-
-        // 【联调诊断】确认无障碍到底能不能读到考勤页文本。
-        //
-        // 真机结论（investigator 实测）：打卡页是 UCWebView/H5，
-        // 且中间有每秒跳动的时钟 → uiautomator dump 永远 could not get idle state。
-        // 所以判定**只能**走无障碍实时节点树（主动 rootInActiveWindow + windows 遍历）。
-        runCatching {
-            Log.i(
-                TAG,
-                "诊断 a11y: kind=" + kind.name +
-                    " readAllText.len=" + text.length +
-                    " readTextLines.size=" + lines.size +
-                    " doneMarkers=" + DONE_MARKERS.count { text.contains(it) },
-            )
+        val service = PunchAccessibilityService.get()
+        if (service != null) {
+            val snap = service.captureSnapshot()
+            runCatching {
+                Log.i(
+                    TAG,
+                    "诊断 a11y: kind=" + kind.name +
+                        " fullText.len=" + snap.fullText.length +
+                        " lines.size=" + snap.lines.size +
+                        " doneMarkers=" + DONE_MARKERS.count { snap.fullText.contains(it) },
+                )
+            }
+            return isTargetDone(snap, kind)
         }
-
-        if (lines.any { targetAlreadyDone(it, kind) }) return true
+        val text = runCatching { readCurrentPageText() }.getOrNull().orEmpty()
         if (text.isEmpty()) return false
         return targetAlreadyDone(text, kind)
     }
@@ -2138,11 +2388,12 @@ class PunchEngine(private val context: Context) {
         return false
     }
 
-    /** 关掉可能的钉钉弹窗 */
+    /** 关掉可能的钉钉弹窗（事件驱动等待消失，最多 450ms） */
     private suspend fun dismissPopups(service: PunchAccessibilityService) {
+        val seenVersion = service.currentEventVersion()
         if (service.clickByText(DingTalkUi.POPUP_DISMISS)) {
             log("关闭了一个弹窗")
-            delay(800)
+            awaitNextUiCheck(service, seenVersion, maxWaitMs = 450L, minSpacingMs = 50L)
         }
     }
 
@@ -2182,38 +2433,38 @@ class PunchEngine(private val context: Context) {
         }
 
         repeat(MAX_RETRY) { attempt ->
-            if (checkQuickPunchOrDone(kind, alreadyDoneBefore) != null) {
+            val currentService = PunchAccessibilityService.get()
+            val preSnap = currentService?.captureSnapshot()
+            if (checkQuickPunchOrDone(kind, alreadyDoneBefore, preSnap) != null) {
                 log("点击前检测到页面已出现成功或完成状态，停止找按钮")
                 return false
             }
 
-            if (pref != ChannelPreference.ROOT_ONLY) {
-                val service = PunchAccessibilityService.get()
-                if (service != null) {
-                    // 第 1/3 次优先手势坐标点击（绕过 H5/UCWebView 吞 ACTION_CLICK）；
-                    // 第 2 次改走 ACTION_CLICK 优先（clickNode 失败时仍会双路互备）。
-                    val preferGesture = attempt != 1
-                    if (service.clickByText(candidates, preferGesture = preferGesture)) {
-                        log(
-                            "无障碍点击打卡按钮（第 " + (attempt + 1) + " 次，" +
-                                service.lastClickDiagnostic + "）",
-                        )
-                        delay(1500)
-                        return true
-                    }
+            if (pref != ChannelPreference.ROOT_ONLY && currentService != null) {
+                // 第 1/3 次优先手势坐标点击（绕过 H5/UCWebView 吞 ACTION_CLICK）；
+                // 第 2 次改走 ACTION_CLICK 优先（clickNode 失败时仍会双路互备）。
+                val preferGesture = attempt != 1
+                if (currentService.clickByText(candidates, preferGesture = preferGesture)) {
                     log(
-                        "无障碍第 " + (attempt + 1) + " 次未击中打卡按钮（" +
-                            service.lastClickDiagnostic + "）",
+                        "无障碍点击打卡按钮（第 " + (attempt + 1) + " 次，" +
+                            currentService.lastClickDiagnostic + "）",
                     )
-                    // 没点到按钮时立即复检是否因极速打卡刚完成并覆盖了按钮，避免后续 dump 卡住导致横幅消逝
-                    if (checkQuickPunchOrDone(kind, alreadyDoneBefore) != null) {
-                        log("无障碍未找到按钮，但检测到极速打卡已完成")
-                        return false
-                    }
-                    // 若未命中当前班次，但存在「已经打过卡了」弹窗遮挡（例如残留的早班弹窗挡住下班按钮），先关闭弹窗再重试
-                    if (DingTalkUi.containsAlreadyPunchedDialog(service.readAllText()) != null) {
-                        dismissPopups(service)
-                    }
+                    // 立即交由 verifyResult 事件驱动监听结果，不再硬等 1500ms
+                    return true
+                }
+                log(
+                    "无障碍第 " + (attempt + 1) + " 次未击中打卡按钮（" +
+                        currentService.lastClickDiagnostic + "）",
+                )
+                // 没点到按钮时立即复检是否因极速打卡刚完成并覆盖了按钮
+                val postSnap = currentService.captureSnapshot()
+                if (checkQuickPunchOrDone(kind, alreadyDoneBefore, postSnap) != null) {
+                    log("无障碍未找到按钮，但检测到极速打卡已完成")
+                    return false
+                }
+                // 若未命中当前班次，但存在「已经打过卡了」弹窗遮挡（例如残留的早班弹窗挡住下班按钮），先关闭弹窗再重试
+                if (DingTalkUi.containsAlreadyPunchedDialog(postSnap.fullText) != null) {
+                    dismissPopups(currentService)
                 }
             }
 
@@ -2226,9 +2477,9 @@ class PunchEngine(private val context: Context) {
             // 还会通过 UiTestAutomationService 强制解绑并重连 PunchAccessibilityService。
             // 因此只要无障碍在线且能读到当前界面文本，就不再在重试循环里跑 uiautomator dump；
             // 仅在 ROOT_ONLY、无障碍离线、或无障碍读不到任何文本时才走 root dump 兜底。
-            val currentService = PunchAccessibilityService.get()
-            val hasLiveAccessibilityUi = currentService != null &&
-                currentService.readAllText().isNotBlank()
+            val liveService = PunchAccessibilityService.get()
+            val hasLiveAccessibilityUi = liveService != null &&
+                liveService.readAllText().isNotBlank()
             val needRootFallback = pref == ChannelPreference.ROOT_ONLY || !hasLiveAccessibilityUi
             if (needRootFallback && pref != ChannelPreference.ACCESSIBILITY_ONLY && RootShell.isAvailable()) {
                 // 限制 dump 超时为 3 秒，避免长时间阻塞让极速打卡顶部横幅消失
@@ -2239,12 +2490,12 @@ class PunchEngine(private val context: Context) {
                         channelUsed = "root"
                         RootShell.tap(node.centerX, node.centerY)
                         log("root 点击打卡按钮 @ " + node.centerX + "," + node.centerY)
-                        delay(1500)
                         return true
                     }
                 }
             }
-            delay(800)
+            val seenVersion = liveService?.currentEventVersion() ?: 0L
+            awaitNextUiCheck(liveService, seenVersion, maxWaitMs = 350L, minSpacingMs = 50L)
         }
         val sampleLines = PunchAccessibilityService.get()
             ?.readTextLines()
@@ -2257,17 +2508,19 @@ class PunchEngine(private val context: Context) {
         return false
     }
 
-    /** 检查当前页面/事件缓存是否已出现成功信号或目标时段已打卡（用于未点到按钮时的极速打卡/弹窗兜底） */
-    private fun checkQuickPunchOrDone(kind: PunchKind, alreadyDoneBefore: Boolean): String? {
-        val service = PunchAccessibilityService.get()
-        val blob = buildString {
-            service?.recentTextBlob()?.let { append(it) }
-            append(' ')
-            append(readCurrentPageText())
-            append(' ')
-            service?.readTextLines()?.forEach { append(it).append('\n') }
+    /** 检查当前页面/事件缓存是否已出现成功信号或目标时段已打卡（复用单遍快照，避免重复走树） */
+    private fun checkQuickPunchOrDone(
+        kind: PunchKind,
+        alreadyDoneBefore: Boolean,
+        snapshot: PunchAccessibilityService.ScreenSnapshot? = null,
+    ): String? {
+        val snap = snapshot ?: PunchAccessibilityService.get()?.captureSnapshot()
+        if (snap != null) {
+            val doneNow = isTargetDone(snap, kind)
+            return judgeResult(snap.combinedBlob(), alreadyDoneBefore, doneNow, kind)
         }
-        val doneNow = readTargetDoneState(kind)
+        val blob = readCurrentPageText()
+        val doneNow = targetAlreadyDone(blob, kind)
         return judgeResult(blob, alreadyDoneBefore, doneNow, kind)
     }
 
@@ -2523,7 +2776,8 @@ class PunchEngine(private val context: Context) {
                 log("外勤检查：已超出上班迟到停手点，停止等待并交由时间窗复查中止")
                 return null
             }
-            val blob = readCurrentPageText()
+            val snap = service?.captureSnapshot()
+            val blob = snap?.fullText ?: readCurrentPageText()
 
             if (blob.isEmpty()) {
                 log("外勤检查：读不到页面文本，按可打处理（由后续步骤兜底）")
@@ -2542,9 +2796,10 @@ class PunchEngine(private val context: Context) {
             alreadySignal?.let { signal ->
                 // 但要排除"今天的上班已打卡，现在该打下班"这种正常情况：
                 // 只有当目标按钮本身已经是"已打卡"时才中止。
-                if (targetAlreadyDone(blob, kind)) {
+                val done = if (snap != null) isTargetDone(snap, kind) else targetAlreadyDone(blob, kind)
+                if (done) {
                     ControlHudOverlay.hide()
-                    val actual = extractActualTimeWithPopupCleanup(kind)
+                    val actual = extractActualTimeWithPopupCleanup(kind, initialSnapshot = snap)
                     log("外勤检查：目标时段已打卡（" + signal + "），无需重复" +
                         (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
                     return PunchResult(
@@ -2656,52 +2911,72 @@ class PunchEngine(private val context: Context) {
      *
      * @return 命中的成功信号原文；判定不出成功时返回 null
      */
-    private suspend fun verifyResult(kind: PunchKind, alreadyDoneBefore: Boolean): String? {
+    private suspend fun verifyResult(kind: PunchKind, alreadyDoneBefore: Boolean): VerifiedOutcome? {
         val service = PunchAccessibilityService.get()
-
-        // 注：无障碍事件缓存已在点击前清空，这里直接保留点击动作起至今的全部瞬时提示/浮层事件
+        val t0 = System.currentTimeMillis()
+        val deadline = t0 + VERIFY_TIMEOUT_MS
         var lastBlobLen = 0
         var lastLinesCount = 0
-        repeat(5) { attempt ->
-            delay(1500)
+        var lastLogAt = 0L
+        var checkCount = 0
+        var failureLogged = false
 
-            val recent = service?.recentTextBlob().orEmpty()
-            val fullText = service?.readAllText().orEmpty()
-            val lines = service?.readTextLines().orEmpty()
-            lastLinesCount = lines.size
+        while (true) {
+            checkCount++
+            val seenVersion = service?.currentEventVersion() ?: 0L
+            val snap = service?.captureSnapshot()
 
-            val blob = buildString {
-                if (recent.isNotEmpty()) append(recent).append(' ')
-                if (fullText.isNotEmpty()) append(fullText).append(' ')
-                if (lines.isNotEmpty()) {
-                    lines.forEach { append(it).append('\n') }
+            val blob: String
+            val doneNow: Boolean
+            if (snap != null) {
+                lastLinesCount = snap.lines.size
+                blob = snap.combinedBlob()
+                doneNow = isTargetDone(snap, kind)
+            } else {
+                val rootText = if (RootShell.isAvailable()) {
+                    RootShell.dumpUiHierarchy(timeoutMs = 3_000L)?.let { UiHierarchy.allText(it) }.orEmpty()
+                } else {
+                    ""
                 }
-                if (service == null && RootShell.isAvailable()) {
-                    RootShell.dumpUiHierarchy(timeoutMs = 6_000L)?.let {
-                        append(UiHierarchy.allText(it))
-                    }
-                }
+                lastLinesCount = 0
+                blob = rootText
+                doneNow = targetAlreadyDone(rootText, kind)
             }
             lastBlobLen = blob.length
 
-            val doneNow = readTargetDoneState(kind)
-
-            // 判定逻辑本身是纯函数（judgeResult），这里只负责取证与重试。
             judgeResult(blob, alreadyDoneBefore, doneNow, kind)?.let { evidence ->
+                val elapsed = System.currentTimeMillis() - t0
                 if (evidence.contains("未打卡变为已打卡")) {
-                    log("判定依据：状态翻转")
+                    log("判定依据：状态翻转（确认耗时 " + elapsed + "ms，第 " + checkCount + " 轮）")
+                } else {
+                    log("结果确认命中（耗时 " + elapsed + "ms，第 " + checkCount + " 轮）")
                 }
-                return evidence
+                return VerifiedOutcome(evidence, snap)
             }
 
-            if (DingTalkUi.containsFailure(blob) != null) {
+            if (!failureLogged && DingTalkUi.containsFailure(blob) != null) {
+                failureLogged = true
                 log("命中失败信号，判定失败")
             }
-            log(
-                "第 " + (attempt + 1) + " 次确认未读到成功信号" +
-                    "（点击前=" + alreadyDoneBefore + " 现在=" + doneNow +
-                    " 文本长度=" + lastBlobLen + " 行数=" + lastLinesCount + "），继续等待"
-            )
+
+            val now = System.currentTimeMillis()
+            if (now - lastLogAt >= 1_500L) {
+                lastLogAt = now
+                log(
+                    "等待确认结果（第 " + checkCount + " 轮，已等 " + (now - t0) +
+                        "ms，点击前=" + alreadyDoneBefore + " 现在=" + doneNow +
+                        " 文本长度=" + lastBlobLen + " 行数=" + lastLinesCount + "）",
+                )
+            }
+
+            val remain = deadline - now
+            if (remain <= 0L) break
+
+            if (service != null) {
+                awaitNextUiCheck(service, seenVersion, minOf(remain, LIVE_EVENT_MAX_WAIT_MS))
+            } else {
+                delay(minOf(remain, 800L))
+            }
         }
         return null
     }

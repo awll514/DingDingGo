@@ -311,9 +311,23 @@ class TargetDoneTest {
         assertTrue(PunchEngine.isTargetDone(bothDone, PunchKind.CLOCK_OUT))
 
         val singleTokenTwoCol = "上班 09:30 下班 18:30 09:30已打卡"
+        assertTrue(
+            "横排两栏表头后仅出现 1 个状态词（上班已打卡）时，第一栏上班卡应判已完成",
+            PunchEngine.isTargetDone(singleTokenTwoCol, PunchKind.CLOCK_IN),
+        )
         assertFalse(
             "横排两栏表头后仅出现 1 个状态词（上班已打卡）时，绝不可误判下班卡已完成",
             PunchEngine.isTargetDone(singleTokenTwoCol, PunchKind.CLOCK_OUT),
+        )
+
+        val missedInDoneOut = "上班 09:30 下班 18:30 缺卡 18:30已打卡"
+        assertFalse(
+            "横排两栏：上班显示缺卡时不得误判上班已完成",
+            PunchEngine.isTargetDone(missedInDoneOut, PunchKind.CLOCK_IN),
+        )
+        assertTrue(
+            "横排两栏：下班显示18:30已打卡时应判下班已完成",
+            PunchEngine.isTargetDone(missedInDoneOut, PunchKind.CLOCK_OUT),
         )
     }
 

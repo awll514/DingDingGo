@@ -114,4 +114,95 @@ class ActualPunchTimeTest {
         val withoutParsedSuccess = withParsed.copy(actualAt = 0L, actualTimeText = null)
         assertEquals(PunchSchedule.formatTime(finish), withoutParsedSuccess.displayTimeText())
     }
+
+    @Test
+    fun liveFastPunchNotificationFromThisMorningIsRecognizedImmediately() {
+        val morningNow = refMillis(9, 28) + 52_000L // 09:28:52
+        val targetMorning = refMillis(9, 30)
+        val signals = listOf(
+            "工作通知:广州丰程商贸有限公司 [14条]考勤打卡：09:28 极速打卡·成功",
+        )
+        val match = PunchEngine.matchLiveFastPunchEvent(
+            signalLines = signals,
+            kind = PunchKind.CLOCK_IN,
+            nowMillis = morningNow,
+            targetAt = targetMorning,
+        )
+        assertNotNull("今早钉钉通知文案应被实时秒认", match)
+        assertEquals("09:28", match?.extractedTime?.displayText)
+
+        // 下午下班打卡不能误认上午 09:28 的通知（即使文案不含"上班"二字）
+        val afternoonNow = refMillis(18, 31)
+        val targetAfternoon = refMillis(18, 30)
+        assertNull(
+            "超时效或不同班次的旧通知绝不可误命中",
+            PunchEngine.matchLiveFastPunchEvent(
+                signalLines = signals,
+                kind = PunchKind.CLOCK_OUT,
+                nowMillis = afternoonNow,
+                targetAt = targetAfternoon,
+            ),
+        )
+
+        // 下班卡在配置下班时间 + 2 秒红线之前绝不提前放行
+        val beforeClockOut = refMillis(18, 29)
+        assertNull(
+            "下班红线前绝不提前放行",
+            PunchEngine.matchLiveFastPunchEvent(
+                signalLines = listOf("18:29 极速打卡·成功"),
+                kind = PunchKind.CLOCK_OUT,
+                nowMillis = beforeClockOut,
+                targetAt = targetAfternoon,
+            ),
+        )
+
+        // 含失败信号时必须拒绝
+        assertNull(
+            PunchEngine.matchLiveFastPunchEvent(
+                signalLines = signals + "网络异常",
+                kind = PunchKind.CLOCK_IN,
+                nowMillis = morningNow,
+                targetAt = targetMorning,
+            ),
+        )
+    }
+
+    @Test
+    fun twoColumnSingleTokenAndAdditionalFormatExtraction() {
+        val singleCol = "上班 09:30 下班 18:30 09:28已打卡"
+        assertEquals(
+            "09:28",
+            PunchEngine.extractActualPunchTime(singleCol, emptyList(), PunchKind.CLOCK_IN, refMillis(9, 30))?.displayText,
+        )
+        assertNull(
+            PunchEngine.extractActualPunchTime(singleCol, emptyList(), PunchKind.CLOCK_OUT, refMillis(18, 30)),
+        )
+
+        val missedInDoneOut = "上班 09:30 下班 18:30 缺卡 18:30已打卡"
+        assertNull(
+            PunchEngine.extractActualPunchTime(missedInDoneOut, emptyList(), PunchKind.CLOCK_IN, refMillis(9, 30)),
+        )
+        assertEquals(
+            "18:30",
+            PunchEngine.extractActualPunchTime(missedInDoneOut, emptyList(), PunchKind.CLOCK_OUT, refMillis(18, 30))?.displayText,
+        )
+
+        assertEquals(
+            "09:28",
+            PunchEngine.extractActualPunchTime("打卡·成功 09:28", listOf("打卡·成功 09:28"), PunchKind.CLOCK_IN, refMillis(9, 30))?.displayText,
+        )
+        assertEquals(
+            "09:28",
+            PunchEngine.extractActualPunchTime("上班09:30 09:28 正常 已打卡", emptyList(), PunchKind.CLOCK_IN, refMillis(9, 30))?.displayText,
+        )
+    }
+
+    @Test
+    fun dingTalkUiReadyDetectsSplashVsOperationalPages() {
+        org.junit.Assert.assertFalse(PunchEngine.isDingTalkUiReady(""))
+        org.junit.Assert.assertFalse(PunchEngine.isDingTalkUiReady("钉钉 让进步发生"))
+        org.junit.Assert.assertTrue(PunchEngine.isDingTalkUiReady("消息 通讯录 工作台 我的"))
+        org.junit.Assert.assertTrue(PunchEngine.isDingTalkUiReady("上班09:30 09:28已打卡 下班18:30 未打卡"))
+        org.junit.Assert.assertTrue(PunchEngine.isDingTalkUiReady("页面停留时间过长，请退出考勤重新进入 取消 确定"))
+    }
 }

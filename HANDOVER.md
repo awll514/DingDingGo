@@ -1,6 +1,6 @@
 # 钉钉GO · 开发与维护交接文档（v1.0.0）
 
-> 最后更新：2026-11-30 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
+> 最后更新：2026-12-02 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
 > 仓库：`https://github.com/awll514/DingDingGo.git` · 分支：`master` · 包名：`com.dingdinggo.app` · 版本：`1.0.0`（`versionCode = 1`）
 
 ---
@@ -50,6 +50,10 @@
    - **停留超时弹窗恢复与手动上班卡全时段放行（2026-11-30，`DingTalkUi.kt` / `PunchEngine.kt` / `PunchForegroundService.kt`）**：
      - 新增 `SESSION_EXPIRED_DIALOG_SIGNALS`（`页面停留时间过长，请退出考勤重新进入`）识别与自动恢复：`isAttendancePage()` 在出现超时弹窗时返回 `false`，并在导航入口、预热等待、外勤等待、按钮点击与结果校验 5 个环节自动点击「确定」/返回退出旧页面并重新进入考勤页。
      - `PunchForegroundService` 与 `PunchEngine.resolveTimeWindowVerdict()` 放行 `SOURCE_MANUAL` 触发的 `CLOCK_IN` 在任意时间手动打卡（不再因过早被拒）；`CLOCK_OUT` 早退红线（`target + 2s`）与自动闹钟上班卡窗仍严格保持不变。
+   - **事件驱动极速识别与预热期即时结案优化（2026-12-02，`accessibility_service_config.xml` / `PunchAccessibilityService.kt` / `PunchEngine.kt` / `DingTalkUi.kt`）**：
+     - **无障碍 0ms 投递与单遍快照**：`notificationTimeout` 降至 `0`；`PunchAccessibilityService` 新增 `beginPunchSession()` / `endPunchSession()` 执行会话开关（空闲后台零处理，保证零消耗）、`signalTexts` 高价值信号独立缓存（防被 UCWebView 每秒时钟刷新挤出）、`awaitUiUpdateSince()` 事件即时唤醒、`captureSnapshot()` 单遍遍历快照、`hasDingTalkWindow()` 多窗口检测，以及 `findClickableByText()` 系统索引快路径。
+     - **预热期极速打卡秒结与毫秒级确认**：`launchDingTalk()` 无障碍在线时取消无谓 `8 秒` 硬等，改为事件驱动探测就绪或实时极速打卡信号；`matchLiveFastPunchEvent()` 实时匹配钉钉通知/横幅并带时效窗口与下班早退红线校验；`holdUntilTarget`（PREWARM）等待期间同步监听实时极速打卡与状态卡完成态，已打完即刻结案（绝不提前点击）；`clickPunchButton()` 与 `verifyResult()` 移除硬编码 `1.5 秒` 等待改为事件驱动 + 复用当轮快照（`extractActualTimeWithPopupCleanup` 附带 `600ms` 短重试）。
+     - **状态卡与词表修复**：`DingTalkUi.NOT_DONE_SIGNALS` 补充 `"缺卡"`，修复横排两栏状态卡仅渲染 1 个状态词时第一栏 `CLOCK_IN` 的状态与时间提取，并扩展 `"打卡·成功 09:28"` 与 `"09:28 正常 已打卡"` 格式解析。
    - **设置页分组结构（`SettingsScreen.kt`）**：
      - 依次为：自动打卡 → 外观 → 打卡时间 → 蓝牙自动打卡 → 公司 Wi-Fi 自动打卡 → 安全 → 通知 → 打卡日志 → 关于（`版本 1.0.0`）→ **调试（「预览钉钉娘悬浮窗」与「预览迟到确认弹窗」）** → **权限与保活**。
 
@@ -77,7 +81,7 @@
 ## 三、开发、测试与验收命令
 
 ```powershell
-# 1. 运行全部单元测试（23 个测试类 / 203 个用例）
+# 1. 运行全部单元测试（23 个测试类 / 206 个用例）
 #    因 AGP 9.x 下 testDebugUnitTest 存在运行时 classpath 缺陷，统一使用该脚本直跑 JUnitCore
 powershell -ExecutionPolicy Bypass -File run-tests.ps1
 

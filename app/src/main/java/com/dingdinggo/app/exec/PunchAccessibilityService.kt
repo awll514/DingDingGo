@@ -6,6 +6,9 @@ import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 无障碍执行通道。
@@ -26,6 +29,23 @@ class PunchAccessibilityService : AccessibilityService() {
         /** 历史事件缓存的容量上限（足够同时保留极速打卡连续两条顶部横幅及其后页面变化） */
         private const val MAX_RECENT = 80
 
+        /** 高价值信号独立缓存上限（避免被每秒刷新的 UCWebView 时钟事件挤出） */
+        private const val MAX_SIGNALS = 32
+
+        private const val SNAPSHOT_MAX_DEPTH = 64
+        private const val SNAPSHOT_MAX_NODES = 3000
+
+        private val HIGH_VALUE_SIGNAL_KEYWORDS = listOf(
+            "打卡",
+            "签到",
+            "打过卡",
+            "外勤",
+            "停留时间过长",
+            "范围",
+            "网络异常",
+            "定位",
+        )
+
         @Volatile
         private var instance: PunchAccessibilityService? = null
 
@@ -36,9 +56,35 @@ class PunchAccessibilityService : AccessibilityService() {
         fun get(): PunchAccessibilityService? = instance
     }
 
+    /** 单次无障碍遍历采集到的完整页面快照与缓存事件快照 */
+    data class ScreenSnapshot(
+        val fullText: String,
+        val lines: List<String>,
+        val recentLines: List<String>,
+        val signalLines: List<String>,
+    ) {
+        fun combinedBlob(): String = buildString {
+            if (signalLines.isNotEmpty()) append(signalLines.joinToString("\n")).append('\n')
+            if (recentLines.isNotEmpty()) append(recentLines.joinToString("\n")).append('\n')
+            if (fullText.isNotEmpty()) append(fullText).append('\n')
+            if (lines.isNotEmpty()) {
+                for (line in lines) {
+                    append(line).append('\n')
+                }
+            }
+        }
+    }
+
     @Volatile
     var lastClickDiagnostic: String = ""
         private set
+
+    /** 执行期监控开关：仅在打卡会话内开启，空闲后台时零事件处理开销 */
+    @Volatile
+    private var activeMonitoring: Boolean = false
+
+    private val eventSeq = AtomicLong(0L)
+    private val _eventVersion = MutableStateFlow(0L)
 
     /** 最近一次从钉钉界面读到的完整文本快照，用于结果判定 */
     private val _lastScreenText = MutableStateFlow("")
@@ -59,6 +105,9 @@ class PunchAccessibilityService : AccessibilityService() {
      * 完全够用，读路径零锁。
      */
     private val recentTexts = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+    /** 高价值通知/横幅/弹窗信号独立缓存，防止被每秒跳动的时钟文本挤掉 */
+    private val signalTexts = java.util.concurrent.CopyOnWriteArrayList<String>()
 
     private val _currentPackage = MutableStateFlow<String?>(null)
     val currentPackage: StateFlow<String?> = _currentPackage.asStateFlow()
@@ -85,6 +134,9 @@ class PunchAccessibilityService : AccessibilityService() {
 
         if (pkg != DingTalkUi.PACKAGE) return
 
+        // 后台零消耗红线：非打卡执行会话期间不处理事件、不读 source、不分配对象
+        if (!activeMonitoring) return
+
         // 汇总本事件里所有文本，作为"界面快照"（覆盖普通文本、Notification/Toast 横幅及弹窗容器子树）
         val builder = StringBuilder()
         for (i in 0 until event.text.size) {
@@ -95,8 +147,9 @@ class PunchAccessibilityService : AccessibilityService() {
             if (it.isNotBlank()) builder.append(it).append(' ')
         }
 
+        val isNotificationEvent = event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
         // 顶部横幅 / Toast / 系统通知事件（TYPE_NOTIFICATION_STATE_CHANGED）文本通常落在 Notification extras 里
-        if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+        if (isNotificationEvent) {
             val notif = event.parcelableData as? android.app.Notification
             if (notif != null) {
                 val extras = notif.extras
@@ -132,8 +185,19 @@ class PunchAccessibilityService : AccessibilityService() {
                 recentTexts.add(snapshot)
                 while (recentTexts.size > MAX_RECENT) recentTexts.removeAt(0)
             }
+            if (isNotificationEvent || isHighValueSignal(snapshot)) {
+                val lastSignal = signalTexts.lastOrNull()
+                if (lastSignal != snapshot) {
+                    signalTexts.add(snapshot)
+                    while (signalTexts.size > MAX_SIGNALS) signalTexts.removeAt(0)
+                }
+            }
         }
+        _eventVersion.value = eventSeq.incrementAndGet()
     }
+
+    private fun isHighValueSignal(text: String): Boolean =
+        HIGH_VALUE_SIGNAL_KEYWORDS.any { text.contains(it) }
 
     /** 有界收集事件源节点文本，避免遗漏顶部横幅容器子节点文案 */
     private fun collectBoundedSourceText(
@@ -160,15 +224,46 @@ class PunchAccessibilityService : AccessibilityService() {
         return sb.toString().trim()
     }
 
+    /** 最近若干条高价值界面/通知信号文本（不被时钟刷新事件挤出） */
+    fun signalTextLines(): List<String> = signalTexts.toList()
+
     /** 最近若干条界面/横幅文本快照列表（按时间先后） */
     fun recentTextLines(): List<String> = recentTexts.toList()
 
     /** 最近若干条界面文本，合并成一个字符串用于判定 */
     fun recentTextBlob(): String = recentTexts.joinToString(" ")
 
+    /** 开始一次打卡执行会话：清空历史缓存并开启事件监听与即时唤醒 */
+    fun beginPunchSession() {
+        resetTextHistory()
+        activeMonitoring = true
+        _eventVersion.value = eventSeq.incrementAndGet()
+    }
+
+    /** 结束本次打卡执行会话：关闭事件处理以保证后台零消耗 */
+    fun endPunchSession() {
+        activeMonitoring = false
+    }
+
+    /** 当前事件版本号，配合 [awaitUiUpdateSince] 实现事件驱动等待 */
+    fun currentEventVersion(): Long = _eventVersion.value
+
+    /**
+     * 事件驱动等待钉钉界面或通知更新；若在 [maxWaitMs] 内无新事件则超时返回 false。
+     */
+    suspend fun awaitUiUpdateSince(lastVersion: Long, maxWaitMs: Long): Boolean {
+        if (_eventVersion.value != lastVersion) return true
+        if (maxWaitMs <= 0L) return false
+        return withTimeoutOrNull(maxWaitMs) {
+            _eventVersion.first { it != lastVersion }
+            true
+        } ?: false
+    }
+
     /** 清空历史快照，避免上一次打卡的"打卡成功"污染本次判定 */
     fun resetTextHistory() {
         recentTexts.clear()
+        signalTexts.clear()
         _lastScreenText.value = ""
     }
 
@@ -180,6 +275,7 @@ class PunchAccessibilityService : AccessibilityService() {
      */
     fun resetEventHistoryOnly() {
         recentTexts.clear()
+        signalTexts.clear()
     }
 
     // ---------- 节点查找与操作 ----------
@@ -215,12 +311,7 @@ class PunchAccessibilityService : AccessibilityService() {
         val roots = dingTalkRoots()
         if (roots.isEmpty()) return null
 
-        val allNodes = ArrayList<AccessibilityNodeInfo>()
-        for (root in roots) {
-            collectTreePreOrder(root, allNodes, depth = 0)
-        }
-
-        // 第一轮：精确相等（先用系统索引，再用全树 DFS 覆盖 contentDescription / UCWebView 虚拟节点）
+        // 第一轮 A（快路径）：先只查系统文本索引，命中即返回，跳过全树遍历
         for (candidate in candidates) {
             for (root in roots) {
                 val found = runCatching {
@@ -234,6 +325,16 @@ class PunchAccessibilityService : AccessibilityService() {
                     }
                 }
             }
+        }
+
+        // 惰性全树收集（仅在系统索引未命中时构建，覆盖 contentDescription / UCWebView 虚拟节点）
+        val allNodes = ArrayList<AccessibilityNodeInfo>()
+        for (root in roots) {
+            collectTreePreOrder(root, allNodes, depth = 0)
+        }
+
+        // 第一轮 B：全树 DFS 精确相等
+        for (candidate in candidates) {
             for (node in allNodes) {
                 if (!hasRenderableBounds(node)) continue
                 val label = nodeOwnLabel(node)
@@ -267,7 +368,7 @@ class PunchAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 第三轮：后序遍历容器的子树聚合文本（应对 H5 把 "下班"+"打卡" 拆进多个子 span 或父节点 clickable=false 的情况）
+        // 第三轮：后序遍历容器的子树聚合文本（仅在前两轮均未命中时惰性构建 postOrder）
         val postOrder = ArrayList<AccessibilityNodeInfo>()
         for (root in roots) {
             collectTreePostOrder(root, postOrder, depth = 0)
@@ -510,6 +611,67 @@ class PunchAccessibilityService : AccessibilityService() {
         return clickNode(node, preferGesture)
     }
 
+    /**
+     * 单遍遍历当前所有钉钉窗口节点树，同时采集 fullText 与 lines，并附带缓存事件快照。
+     * 避免单次判定循环内多次重复走树造成的 IPC 开销。
+     */
+    fun captureSnapshot(): ScreenSnapshot {
+        val recent = recentTexts.toList()
+        val signals = signalTexts.toList()
+        val roots = dingTalkRoots()
+        if (roots.isEmpty()) {
+            return ScreenSnapshot(
+                fullText = "",
+                lines = emptyList(),
+                recentLines = recent,
+                signalLines = signals,
+            )
+        }
+        val fullTextSb = StringBuilder()
+        val linesOut = ArrayList<String>()
+        val visited = intArrayOf(0)
+        for (root in roots) {
+            collectSnapshot(root, fullTextSb, linesOut, depth = 0, visited = visited)
+        }
+        return ScreenSnapshot(
+            fullText = fullTextSb.toString(),
+            lines = linesOut,
+            recentLines = recent,
+            signalLines = signals,
+        )
+    }
+
+    private fun collectSnapshot(
+        node: AccessibilityNodeInfo?,
+        fullTextSb: StringBuilder,
+        linesOut: MutableList<String>,
+        depth: Int,
+        visited: IntArray,
+    ) {
+        if (node == null || depth > SNAPSHOT_MAX_DEPTH || visited[0] >= SNAPSHOT_MAX_NODES) return
+        visited[0]++
+
+        val t = runCatching { node.text?.toString() }.getOrNull().orEmpty().trim()
+        val d = runCatching { node.contentDescription?.toString() }.getOrNull().orEmpty().trim()
+        if (t.isNotEmpty()) fullTextSb.append(t).append(' ')
+        if (d.isNotEmpty()) fullTextSb.append(d).append(' ')
+
+        val line = when {
+            t.isNotEmpty() && d.isNotEmpty() && t != d -> "$t $d"
+            t.isNotEmpty() -> t
+            else -> d
+        }
+        if (line.isNotEmpty()) {
+            linesOut.add(line)
+        }
+
+        val count = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until count) {
+            if (visited[0] >= SNAPSHOT_MAX_NODES) break
+            collectSnapshot(runCatching { node.getChild(i) }.getOrNull(), fullTextSb, linesOut, depth + 1, visited)
+        }
+    }
+
     /** 读取当前所有钉钉窗口内的文本（兼容 H5 弹窗/浮层多窗口） */
     fun readAllText(): String {
         val roots = dingTalkRoots()
@@ -576,6 +738,18 @@ class PunchAccessibilityService : AccessibilityService() {
     fun foregroundPackage(): String? {
         val root = rootNodeOrNull() ?: return null
         return root.packageName?.toString()
+    }
+
+    /** 当前是否存在可见的钉钉窗口（兼容悬浮控制条、通知横幅叠加等场景，不回退到其他应用窗口） */
+    fun hasDingTalkWindow(): Boolean {
+        val active = rootNodeOrNull()
+        if (active != null && active.packageName?.toString() == DingTalkUi.PACKAGE) {
+            return true
+        }
+        val allWindows = runCatching { windows }.getOrNull() ?: return false
+        return allWindows.any { win ->
+            runCatching { win.root?.packageName?.toString() == DingTalkUi.PACKAGE }.getOrDefault(false)
+        }
     }
 
     /** 上滑手势（用于解锁及列表滑动；起点避开屏下指纹区域 ~640,2100 与中部通知列表） */

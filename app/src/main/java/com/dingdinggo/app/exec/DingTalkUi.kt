@@ -224,6 +224,7 @@ object DingTalkUi {
     val NOT_DONE_SIGNALS = listOf(
         "未打卡",
         "尚未打卡",
+        "缺卡",
     )
 
     /**
