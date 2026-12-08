@@ -293,11 +293,13 @@ object DingTalkUi {
     val SESSION_EXPIRED_DIALOG_SIGNALS = listOf(
         "页面停留时间过长，请退出考勤重新进入",
         "页面停留时间过长",
+        "停留时间过长",
         "请退出考勤重新进入",
+        "退出考勤重新进入",
     )
 
     /** 超时弹窗的确认退出按钮（仅在命中 SESSION_EXPIRED_DIALOG_SIGNALS 时点击，绝不盲点全局"确定"） */
-    val SESSION_EXPIRED_CONFIRM = listOf("确定")
+    val SESSION_EXPIRED_CONFIRM = listOf("确定", "我知道了", "重新进入")
 
     /**
      * 触发"点了但没跳转"误判的元素。

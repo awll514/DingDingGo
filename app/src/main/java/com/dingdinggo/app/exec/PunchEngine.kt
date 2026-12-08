@@ -527,6 +527,31 @@ class PunchEngine(private val context: Context) {
             return ExtractedPunchTime(millis = cal.timeInMillis, displayText = display)
         }
 
+        /**
+         * 结果确认单步判定（纯函数，可直接单测）。
+         *
+         * 必须使用实时窗口文本 [liveText] 检查停留超时弹窗，绝不从包含历史事件缓存的
+         * [combinedBlob] 中判定，防止恢复重进后缓存残留引发误判。
+         */
+        internal fun evaluateVerifyStep(
+            liveText: String,
+            combinedBlob: String,
+            alreadyDoneBefore: Boolean,
+            doneNow: Boolean,
+            kind: PunchKind = PunchKind.MANUAL,
+        ): VerifyStepDecision {
+            judgeResult(combinedBlob, alreadyDoneBefore, doneNow, kind)?.let { evidence ->
+                return VerifyStepDecision.Success(evidence)
+            }
+            if (DingTalkUi.containsSessionExpiredDialog(liveText) != null) {
+                return VerifyStepDecision.SessionExpired
+            }
+            DingTalkUi.containsFailure(combinedBlob)?.let { signal ->
+                return VerifyStepDecision.Failure(signal)
+            }
+            return VerifyStepDecision.Pending
+        }
+
         /** 按文本先后顺序抽取状态词序列：true=已打卡，false=未打卡 */
         private fun findOrderedStatusTokens(text: String): List<Boolean> =
             findOrderedStatusHits(text).map { it.done }
@@ -958,11 +983,23 @@ class PunchEngine(private val context: Context) {
         data class Late(val lateSec: Long) : TimeWindowVerdict
     }
 
-    /** 结果确认返回对象：携带判定证据与当轮已采集的快照，避免重复遍历无障碍树 */
-    private data class VerifiedOutcome(
-        val evidence: String,
-        val snapshot: PunchAccessibilityService.ScreenSnapshot?,
-    )
+    /** 结果确认单步纯判定结论 */
+    internal sealed interface VerifyStepDecision {
+        data class Success(val evidence: String) : VerifyStepDecision
+        data object SessionExpired : VerifyStepDecision
+        data class Failure(val signal: String) : VerifyStepDecision
+        data object Pending : VerifyStepDecision
+    }
+
+    /** 结果确认返回对象：携带判定证据与当轮已采集的快照，避免重复遍历无障碍树；或指示命中停留超时弹窗 */
+    private sealed interface VerifyOutcome {
+        data class Success(
+            val evidence: String,
+            val snapshot: PunchAccessibilityService.ScreenSnapshot?,
+        ) : VerifyOutcome
+
+        data object SessionExpired : VerifyOutcome
+    }
 
     private val trace = mutableListOf<String>()
     private var channelUsed = "none"
@@ -1195,7 +1232,6 @@ class PunchEngine(private val context: Context) {
                 if (waitMs > 0L) {
                     log("预热完成，停在考勤页等待目标时刻（还有 " + (waitMs / 1000L) + " 秒）")
                     val service = PunchAccessibilityService.get()
-                    var lastExpiredCheckAt = System.currentTimeMillis()
                     while (true) {
                         val now = System.currentTimeMillis()
                         val remaining = releaseAt - now
@@ -1210,12 +1246,11 @@ class PunchEngine(private val context: Context) {
                         )
                         currentCoroutineContext().ensureActive()
 
-                        tryFinishAlreadyDoneOrFastPunch(kind, targetAt)?.let { return it }
+                        val snap = service?.captureSnapshot()
+                        tryFinishAlreadyDoneOrFastPunch(kind, targetAt, snap)?.let { return it }
 
-                        val afterNow = System.currentTimeMillis()
-                        val afterRemaining = releaseAt - afterNow
-                        if (afterRemaining > 5_000L && afterNow - lastExpiredCheckAt >= 5_000L) {
-                            lastExpiredCheckAt = afterNow
+                        val liveText = snap?.fullText ?: readCurrentPageText()
+                        if (DingTalkUi.containsSessionExpiredDialog(liveText) != null) {
                             if (recoverFromSessionExpiredIfNeeded(pref)) {
                                 tryFinishAlreadyDoneOrFastPunch(kind, targetAt)?.let { return it }
                             }
@@ -1245,7 +1280,11 @@ class PunchEngine(private val context: Context) {
                 }
 
                 // 预热停留结束前再兜底排查一次停留超时弹窗，避免过点点击无效
-                recoverFromSessionExpiredIfNeeded(pref)
+                if (DingTalkUi.containsSessionExpiredDialog(readCurrentPageText()) != null &&
+                    !recoverFromSessionExpiredIfNeeded(pref)
+                ) {
+                    navigateToAttendance(pref)
+                }
             }
 
             // ---- 5.5 安全闸门（绝不能跳过） ----
@@ -1330,10 +1369,18 @@ class PunchEngine(private val context: Context) {
                 return fail(PunchStage.CLICK, "未找到打卡按钮或点击无效")
             }
 
-            // ---- 7. 确认结果（事件驱动，唯一成功依据） ----
+            // ---- 7. 确认结果（事件驱动，唯一成功依据；命中停留超时弹窗时立即闭环恢复并重打） ----
             var verified = verifyResult(kind, alreadyDoneBefore)
-            if (verified == null && recoverFromSessionExpiredIfNeeded(pref)) {
-                log("校验阶段检测到停留超时弹窗并已重新进入考勤页，补做状态检查与重试")
+            var recoveryAttempts = 0
+            while (recoveryAttempts < 2 && (verified is VerifyOutcome.SessionExpired ||
+                    (verified == null && DingTalkUi.containsSessionExpiredDialog(readCurrentPageText()) != null))
+            ) {
+                recoveryAttempts++
+                if (!recoverFromSessionExpiredIfNeeded(pref)) {
+                    log("校验阶段处理停留超时弹窗后未能重进考勤页（第 " + recoveryAttempts + " 次）")
+                    break
+                }
+                log("校验阶段检测到停留超时弹窗并已重新进入考勤页（第 " + recoveryAttempts + " 次），补做状态检查与重试")
                 val recoveredSnap = PunchAccessibilityService.get()?.captureSnapshot()
                 val recoveredDone = if (recoveredSnap != null) {
                     isTargetDone(recoveredSnap, kind)
@@ -1341,7 +1388,8 @@ class PunchEngine(private val context: Context) {
                     readTargetDoneState(kind)
                 }
                 if (recoveredDone && !alreadyDoneBefore) {
-                    verified = VerifiedOutcome("退出重进考勤页后状态卡显示已打卡", recoveredSnap)
+                    verified = VerifyOutcome.Success("退出重进考勤页后状态卡显示已打卡", recoveredSnap)
+                    break
                 } else if (!recoveredDone) {
                     val retryGuard = checkSafetyGate(
                         kind = kind,
@@ -1357,25 +1405,24 @@ class PunchEngine(private val context: Context) {
                         verifyResult(kind, alreadyDoneBefore)
                     } else {
                         val s = PunchAccessibilityService.get()?.captureSnapshot()
-                        checkQuickPunchOrDone(kind, alreadyDoneBefore, s)?.let { VerifiedOutcome(it, s) }
+                        checkQuickPunchOrDone(kind, alreadyDoneBefore, s)?.let { VerifyOutcome.Success(it, s) }
                     }
                 }
             }
-            if (verified == null) {
-                return fail(
+            val successOutcome = verified as? VerifyOutcome.Success
+                ?: return fail(
                     PunchStage.VERIFY,
                     "未从钉钉界面读到成功反馈，按失败处理",
                 )
-            }
 
             ControlHudOverlay.hide()
-            val actual = extractActualTimeWithPopupCleanup(kind, initialSnapshot = verified.snapshot)
-            log("判定成功，依据: " + verified.evidence + (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
+            val actual = extractActualTimeWithPopupCleanup(kind, initialSnapshot = successOutcome.snapshot)
+            log("判定成功，依据: " + successOutcome.evidence + (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
             return PunchResult(
                 success = true,
                 stage = PunchStage.FINISH,
                 message = "打卡成功",
-                evidence = verified.evidence,
+                evidence = successOutcome.evidence,
                 trace = trace.toList(),
                 channelUsed = channelUsed,
                 actualAt = actual?.millis ?: 0L,
@@ -2047,9 +2094,9 @@ class PunchEngine(private val context: Context) {
      */
     /** 统一导航进入考勤页（按通道偏好自动降级） */
     private suspend fun navigateToAttendance(pref: ChannelPreference): Boolean = when (pref) {
-        ChannelPreference.ACCESSIBILITY_ONLY -> navigateWithAccessibility()
+        ChannelPreference.ACCESSIBILITY_ONLY -> navigateWithAccessibility(pref)
         ChannelPreference.ROOT_ONLY -> navigateWithRoot()
-        ChannelPreference.AUTO -> navigateWithAccessibility().also { ok ->
+        ChannelPreference.AUTO -> navigateWithAccessibility(pref).also { ok ->
             if (!ok) {
                 log("无障碍导航失败，降级到 root 通道")
                 channelUsed = "root"
@@ -2057,49 +2104,157 @@ class PunchEngine(private val context: Context) {
         } || navigateWithRoot()
     }
 
+    /** 读取实时窗口文本（无障碍优先；仅在 ROOT_ONLY 或无障碍离线/读不到文本时走 root dump） */
+    private fun readLiveUiTextForDialog(pref: ChannelPreference): String {
+        val service = PunchAccessibilityService.get()
+        if (pref != ChannelPreference.ROOT_ONLY && service != null) {
+            val a11yText = runCatching { service.readAllText() }.getOrNull().orEmpty()
+            if (a11yText.isNotBlank()) return a11yText
+        }
+        if (pref != ChannelPreference.ACCESSIBILITY_ONLY && RootShell.isAvailable()) {
+            return runCatching {
+                RootShell.dumpUiHierarchy(timeoutMs = 3_000L)?.let { UiHierarchy.allText(it) }
+            }.getOrNull().orEmpty()
+        }
+        return service?.let { runCatching { it.readAllText() }.getOrNull() }.orEmpty()
+    }
+
+    /** 发送返回键（优先无障碍，不可用时降级 root input keyevent 4） */
+    private fun sendBackNavigation(pref: ChannelPreference): Boolean {
+        val backed = if (pref != ChannelPreference.ROOT_ONLY) {
+            PunchAccessibilityService.get()?.pressBack() == true
+        } else {
+            false
+        }
+        if (!backed && pref != ChannelPreference.ACCESSIBILITY_ONLY && RootShell.isAvailable()) {
+            RootShell.execQuiet("input keyevent 4", timeoutMs = 4_000)
+            return true
+        }
+        return backed
+    }
+
+    /** 事件驱动等待界面条件满足 */
+    private suspend fun awaitLiveUiCondition(
+        service: PunchAccessibilityService?,
+        maxWaitMs: Long,
+        predicate: () -> Boolean,
+    ): Boolean {
+        if (predicate()) return true
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val seenVersion = service?.currentEventVersion() ?: 0L
+            val remain = deadline - System.currentTimeMillis()
+            if (remain <= 0L) break
+            awaitNextUiCheck(service, seenVersion, minOf(remain, LIVE_EVENT_MAX_WAIT_MS))
+            if (predicate()) return true
+        }
+        return predicate()
+    }
+
     /** 若当前出现钉钉「页面停留时间过长，请退出考勤重新进入」弹窗，点「确定」并确保退出旧考勤页 */
     private suspend fun dismissSessionExpiredAndLeaveAttendance(pref: ChannelPreference): Boolean {
-        val current = readCurrentPageText()
+        val current = readLiveUiTextForDialog(pref)
         if (DingTalkUi.containsSessionExpiredDialog(current) == null) return false
 
-        log("检测到考勤页停留超时弹窗，点击「确定」退出考勤页以重新进入")
-        var confirmed = false
-        if (pref != ChannelPreference.ROOT_ONLY) {
-            val service = PunchAccessibilityService.get()
-            if (service != null &&
-                service.clickByText(DingTalkUi.SESSION_EXPIRED_CONFIRM, preferGesture = true)
-            ) {
-                confirmed = true
-                log("无障碍点击超时弹窗「确定」（" + service.lastClickDiagnostic + "）")
+        log("检测到考勤页停留超时弹窗，开始闭环关闭并退出旧考勤页")
+        val service = PunchAccessibilityService.get()
+        var dialogDismissed = false
+
+        // Phase A：最多 3 轮递进关闭弹窗（严禁在无障碍在线时调用 uiautomator dump）
+        if (pref != ChannelPreference.ROOT_ONLY && service != null) {
+            repeat(3) { round ->
+                val targetNode = service.findClickableByTextInMatchingRoot(
+                    rootPredicate = { DingTalkUi.containsSessionExpiredDialog(it) != null },
+                    candidates = DingTalkUi.SESSION_EXPIRED_CONFIRM,
+                )
+                var clicked = false
+                if (targetNode != null) {
+                    when (round) {
+                        0 -> {
+                            clicked = service.clickNode(targetNode, preferGesture = false)
+                            log("无障碍 ACTION_CLICK 超时弹窗「确定」=" + clicked + "（" + service.lastClickDiagnostic + "）")
+                        }
+                        1 -> {
+                            clicked = service.clickNode(targetNode, preferGesture = true)
+                            log("无障碍手势点击超时弹窗「确定」=" + clicked + "（" + service.lastClickDiagnostic + "）")
+                        }
+                        else -> {
+                            val center = service.getNodeCenterInScreen(targetNode)
+                            if (center != null && RootShell.isAvailable()) {
+                                channelUsed = "root"
+                                RootShell.tap(center.first, center.second)
+                                clicked = true
+                                log("root 坐标点击超时弹窗「确定」@ " + center.first + "," + center.second)
+                            } else {
+                                clicked = service.clickNode(targetNode, preferGesture = true)
+                                log("第 3 轮无障碍兜底点击超时弹窗「确定」=" + clicked)
+                            }
+                        }
+                    }
+                } else {
+                    log("第 " + (round + 1) + " 轮未在弹窗窗口定位到「确定」按钮")
+                }
+
+                if (clicked && awaitLiveUiCondition(service, 1_200L) {
+                        val txt = readLiveUiTextForDialog(pref)
+                        DingTalkUi.containsSessionExpiredDialog(txt) == null
+                    }
+                ) {
+                    dialogDismissed = true
+                    return@repeat
+                }
             }
-        }
-        if (!confirmed && pref != ChannelPreference.ACCESSIBILITY_ONLY && RootShell.isAvailable()) {
+        } else if (pref != ChannelPreference.ACCESSIBILITY_ONLY && RootShell.isAvailable()) {
             val xml = RootShell.dumpUiHierarchy(timeoutMs = 3_000L)
             val node = xml?.let { UiHierarchy.findNode(it, DingTalkUi.SESSION_EXPIRED_CONFIRM) }
             if (node != null) {
                 channelUsed = "root"
                 RootShell.tap(node.centerX, node.centerY)
-                confirmed = true
                 log("root 点击超时弹窗「确定」@ " + node.centerX + "," + node.centerY)
+                delay(1_000L)
+                dialogDismissed = DingTalkUi.containsSessionExpiredDialog(readLiveUiTextForDialog(pref)) == null
             }
         }
 
-        delay(1200)
-
-        // 若点「确定」后只关闭了弹窗但仍停留在过期考勤页，补一次返回键彻底退出考勤页
-        val afterConfirm = readCurrentPageText()
-        if (DingTalkUi.containsSessionExpiredDialog(afterConfirm) != null || isAttendancePage(afterConfirm)) {
-            val backed = if (pref != ChannelPreference.ROOT_ONLY) {
-                PunchAccessibilityService.get()?.pressBack() == true
-            } else {
-                false
+        // Phase A 兜底：若弹窗仍存在，尝试点击「取消」或发送返回键关闭弹窗
+        if (!dialogDismissed && DingTalkUi.containsSessionExpiredDialog(readLiveUiTextForDialog(pref)) != null) {
+            if (pref != ChannelPreference.ROOT_ONLY && service != null) {
+                service.clickByText(listOf("取消"), preferGesture = false)
             }
-            if (!backed && RootShell.isAvailable()) {
-                RootShell.execQuiet("input keyevent 4", timeoutMs = 4_000)
+            sendBackNavigation(pref)
+            awaitLiveUiCondition(service, 800L) {
+                DingTalkUi.containsSessionExpiredDialog(readLiveUiTextForDialog(pref)) == null
             }
-            log("超时弹窗处理后仍在旧考勤页，已发送返回键退出过期页面")
-            delay(1000)
         }
+
+        // Phase B：确保真正离开过期考勤页（最多 2 次返回 + LaunchHomeActivity 兜底）
+        repeat(2) { step ->
+            val after = readLiveUiTextForDialog(pref)
+            if (DingTalkUi.containsSessionExpiredDialog(after) == null && !isAttendancePage(after)) {
+                return@repeat
+            }
+            sendBackNavigation(pref)
+            log("超时弹窗处理后仍在旧考勤页，发送返回键退出（第 " + (step + 1) + " 次）")
+            awaitLiveUiCondition(service, 1_500L) {
+                val txt = readLiveUiTextForDialog(pref)
+                DingTalkUi.containsSessionExpiredDialog(txt) == null && !isAttendancePage(txt)
+            }
+        }
+
+        val stillStuck = readLiveUiTextForDialog(pref).let {
+            DingTalkUi.containsSessionExpiredDialog(it) != null || isAttendancePage(it)
+        }
+        if (stillStuck && pref != ChannelPreference.ACCESSIBILITY_ONLY && RootShell.isAvailable()) {
+            log("返回键仍停留在过期考勤页，使用 am start LaunchHomeActivity 强制切回主界面")
+            RootShell.execQuiet(
+                "am start -n com.alibaba.android.rimet/.biz.LaunchHomeActivity --activity-clear-top",
+                timeoutMs = 8_000L,
+            )
+            delay(1_200L)
+        }
+
+        // Phase C：清空事件缓存里的旧弹窗/旧页面残留，避免干扰重进后的判断
+        PunchAccessibilityService.get()?.resetEventHistoryOnly()
         return true
     }
 
@@ -2111,7 +2266,7 @@ class PunchEngine(private val context: Context) {
         return reentered
     }
 
-    private suspend fun navigateWithAccessibility(): Boolean {
+    private suspend fun navigateWithAccessibility(pref: ChannelPreference = ChannelPreference.AUTO): Boolean {
         val service = PunchAccessibilityService.get()
         if (service == null) {
             log("无障碍服务未连接")
@@ -2121,13 +2276,13 @@ class PunchEngine(private val context: Context) {
 
         // 如果打开钉钉时恰好停在上次过期的考勤页（显示停留超时弹窗），先退掉再重新进
         if (DingTalkUi.containsSessionExpiredDialog(service.readAllText()) != null) {
-            dismissSessionExpiredAndLeaveAttendance(ChannelPreference.ACCESSIBILITY_ONLY)
+            dismissSessionExpiredAndLeaveAttendance(pref)
         }
 
         dismissPopups(service)
 
         // ---- 路径 A：消息页顶部「打卡」快捷入口 ----
-        if (tryQuickPunchEntry(service)) return true
+        if (tryQuickPunchEntry(service, pref)) return true
 
         // ---- 路径 B：工作台 → 考勤打卡 ----
         // 工作台本身列有“日志/审批/请假/汇报工作”等应用图标，不可用 WRONG_PAGE_MARKERS 误拒工作台
@@ -2149,7 +2304,7 @@ class PunchEngine(private val context: Context) {
         // ---- 路径 C：从工作台返回后再试一次顶部快捷入口 ----
         service.pressBack()
         delay(800)
-        if (tryQuickPunchEntry(service)) return true
+        if (tryQuickPunchEntry(service, pref)) return true
 
         return false
     }
@@ -2166,8 +2321,15 @@ class PunchEngine(private val context: Context) {
      *
      * @return true 表示已经进入考勤页
      */
-    private suspend fun tryQuickPunchEntry(service: PunchAccessibilityService): Boolean {
-        val before = service.readAllText()
+    private suspend fun tryQuickPunchEntry(
+        service: PunchAccessibilityService,
+        pref: ChannelPreference = ChannelPreference.AUTO,
+    ): Boolean {
+        var before = service.readAllText()
+        if (DingTalkUi.containsSessionExpiredDialog(before) != null) {
+            dismissSessionExpiredAndLeaveAttendance(pref)
+            before = service.readAllText()
+        }
         // 已经在这页了就别再点
         if (looksLikeAttendancePage(before)) {
             log("顶部快捷入口：当前已在考勤页")
@@ -2185,9 +2347,24 @@ class PunchEngine(private val context: Context) {
         val t0 = System.currentTimeMillis()
         val deadline = t0 + 15_000L
         var entered = false
+        var expiredRecoveries = 0
         while (System.currentTimeMillis() < deadline) {
             val seenVersion = service.currentEventVersion()
             val nowText = service.readAllText()
+            if (DingTalkUi.containsSessionExpiredDialog(nowText) != null && expiredRecoveries < 2) {
+                expiredRecoveries++
+                log("顶部快捷入口：等待期间命中停留超时弹窗，立即退出重进（第 " + expiredRecoveries + " 次）")
+                dismissSessionExpiredAndLeaveAttendance(pref)
+                if (looksLikeAttendancePage(service.readAllText())) {
+                    entered = true
+                    break
+                }
+                if (!service.clickByText(DingTalkUi.QUICK_PUNCH)) {
+                    log("顶部快捷入口：恢复后未找到「打卡」入口，转入工作台路径")
+                    return false
+                }
+                continue
+            }
             if (looksLikeAttendancePage(nowText)) {
                 entered = true
                 break
@@ -2221,6 +2398,11 @@ class PunchEngine(private val context: Context) {
             return false
         }
 
+        if (DingTalkUi.containsSessionExpiredDialog(before) != null) {
+            log(label + "：检测到停留超时弹窗，中止当前点击交由恢复流程处理")
+            return false
+        }
+
         // 已经在目标页面上？直接算成功，不重复点
         if (looksLikeAttendancePage(before)) {
             log(label + "：当前已在考勤页")
@@ -2240,6 +2422,10 @@ class PunchEngine(private val context: Context) {
         while (System.currentTimeMillis() < deadline) {
             val seenVersion = service.currentEventVersion()
             val now = service.readAllText()
+            if (DingTalkUi.containsSessionExpiredDialog(now) != null) {
+                log(label + "：跳转后命中停留超时弹窗，中止交由恢复流程处理")
+                return false
+            }
             if (now.isNotEmpty() && now != before) {
                 after = now
                 changed = true
@@ -2433,8 +2619,16 @@ class PunchEngine(private val context: Context) {
         }
 
         repeat(MAX_RETRY) { attempt ->
-            val currentService = PunchAccessibilityService.get()
-            val preSnap = currentService?.captureSnapshot()
+            var currentService = PunchAccessibilityService.get()
+            var preSnap = currentService?.captureSnapshot()
+            val preLiveText = preSnap?.fullText ?: readCurrentPageText()
+            if (DingTalkUi.containsSessionExpiredDialog(preLiveText) != null) {
+                log("点击前检测到停留超时弹窗遮挡，先关闭并重进考勤页")
+                if (recoverFromSessionExpiredIfNeeded(pref)) {
+                    currentService = PunchAccessibilityService.get()
+                    preSnap = currentService?.captureSnapshot()
+                }
+            }
             if (checkQuickPunchOrDone(kind, alreadyDoneBefore, preSnap) != null) {
                 log("点击前检测到页面已出现成功或完成状态，停止找按钮")
                 return false
@@ -2911,7 +3105,7 @@ class PunchEngine(private val context: Context) {
      *
      * @return 命中的成功信号原文；判定不出成功时返回 null
      */
-    private suspend fun verifyResult(kind: PunchKind, alreadyDoneBefore: Boolean): VerifiedOutcome? {
+    private suspend fun verifyResult(kind: PunchKind, alreadyDoneBefore: Boolean): VerifyOutcome? {
         val service = PunchAccessibilityService.get()
         val t0 = System.currentTimeMillis()
         val deadline = t0 + VERIFY_TIMEOUT_MS
@@ -2926,10 +3120,12 @@ class PunchEngine(private val context: Context) {
             val seenVersion = service?.currentEventVersion() ?: 0L
             val snap = service?.captureSnapshot()
 
+            val liveText: String
             val blob: String
             val doneNow: Boolean
             if (snap != null) {
                 lastLinesCount = snap.lines.size
+                liveText = snap.fullText
                 blob = snap.combinedBlob()
                 doneNow = isTargetDone(snap, kind)
             } else {
@@ -2939,24 +3135,37 @@ class PunchEngine(private val context: Context) {
                     ""
                 }
                 lastLinesCount = 0
+                liveText = rootText
                 blob = rootText
                 doneNow = targetAlreadyDone(rootText, kind)
             }
             lastBlobLen = blob.length
 
-            judgeResult(blob, alreadyDoneBefore, doneNow, kind)?.let { evidence ->
-                val elapsed = System.currentTimeMillis() - t0
-                if (evidence.contains("未打卡变为已打卡")) {
-                    log("判定依据：状态翻转（确认耗时 " + elapsed + "ms，第 " + checkCount + " 轮）")
-                } else {
-                    log("结果确认命中（耗时 " + elapsed + "ms，第 " + checkCount + " 轮）")
+            when (val decision = evaluateVerifyStep(liveText, blob, alreadyDoneBefore, doneNow, kind)) {
+                is VerifyStepDecision.Success -> {
+                    val elapsed = System.currentTimeMillis() - t0
+                    if (decision.evidence.contains("未打卡变为已打卡")) {
+                        log("判定依据：状态翻转（确认耗时 " + elapsed + "ms，第 " + checkCount + " 轮）")
+                    } else {
+                        log("结果确认命中（耗时 " + elapsed + "ms，第 " + checkCount + " 轮）")
+                    }
+                    return VerifyOutcome.Success(decision.evidence, snap)
                 }
-                return VerifiedOutcome(evidence, snap)
-            }
 
-            if (!failureLogged && DingTalkUi.containsFailure(blob) != null) {
-                failureLogged = true
-                log("命中失败信号，判定失败")
+                VerifyStepDecision.SessionExpired -> {
+                    val elapsed = System.currentTimeMillis() - t0
+                    log("确认阶段实时检测到停留超时弹窗（耗时 " + elapsed + "ms，第 " + checkCount + " 轮），立即中断等待并恢复")
+                    return VerifyOutcome.SessionExpired
+                }
+
+                is VerifyStepDecision.Failure -> {
+                    if (!failureLogged) {
+                        failureLogged = true
+                        log("命中失败信号（" + decision.signal + "），判定失败")
+                    }
+                }
+
+                VerifyStepDecision.Pending -> Unit
             }
 
             val now = System.currentTimeMillis()

@@ -310,28 +310,74 @@ class PunchAccessibilityService : AccessibilityService() {
     fun findClickableByText(candidates: List<String>): AccessibilityNodeInfo? {
         val roots = dingTalkRoots()
         if (roots.isEmpty()) return null
+        for (root in roots) {
+            findClickableByTextInRoot(root, candidates)?.let { return it }
+        }
+        return null
+    }
 
+    /**
+     * 先按顶层优先顺序在文本匹配 [rootPredicate] 的窗口内查找按钮（防止误点弹窗底层的背景页），
+     * 若未找到再回退全窗口查找。
+     */
+    fun findClickableByTextInMatchingRoot(
+        rootPredicate: (String) -> Boolean,
+        candidates: List<String>,
+    ): AccessibilityNodeInfo? {
+        val matchingRoot = findRootMatching(rootPredicate)
+        if (matchingRoot != null) {
+            findClickableByTextInRoot(matchingRoot, candidates)?.let { return it }
+        }
+        return findClickableByText(candidates)
+    }
+
+    /** 按顶层优先顺序返回首个文本满足 [predicate] 的窗口根节点 */
+    fun findRootMatching(predicate: (String) -> Boolean): AccessibilityNodeInfo? {
+        val roots = dingTalkRoots()
+        for (root in roots) {
+            val sb = StringBuilder()
+            collectText(root, sb, 0)
+            if (predicate(sb.toString())) return root
+        }
+        return null
+    }
+
+    /** 读取节点屏幕中心坐标并校验处于可见屏幕范围内 */
+    fun getNodeCenterInScreen(node: AccessibilityNodeInfo): Pair<Int, Int>? {
+        val rect = android.graphics.Rect()
+        val ok = runCatching { node.getBoundsInScreen(rect); true }.getOrDefault(false)
+        if (!ok || rect.width() <= 0 || rect.height() <= 0) return null
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val dm = resources.displayMetrics
+        return if (cx in 1 until dm.widthPixels && cy in 1 until dm.heightPixels) {
+            cx to cy
+        } else {
+            null
+        }
+    }
+
+    private fun findClickableByTextInRoot(
+        root: AccessibilityNodeInfo,
+        candidates: List<String>,
+    ): AccessibilityNodeInfo? {
         // 第一轮 A（快路径）：先只查系统文本索引，命中即返回，跳过全树遍历
         for (candidate in candidates) {
-            for (root in roots) {
-                val found = runCatching {
-                    root.findAccessibilityNodeInfosByText(candidate)
-                }.getOrNull() ?: emptyList()
-                for (node in found) {
-                    if (!hasRenderableBounds(node)) continue
-                    val label = nodeOwnLabel(node)
-                    if (AccessibilityTextMatcher.matchesExactLabel(label, candidate)) {
-                        clickableAncestorOrSelf(node)?.let { return it }
-                    }
+            val found = runCatching {
+                root.findAccessibilityNodeInfosByText(candidate)
+            }.getOrNull() ?: emptyList()
+            for (node in found) {
+                if (!hasRenderableBounds(node)) continue
+                val label = nodeOwnLabel(node)
+                if (AccessibilityTextMatcher.matchesExactLabel(label, candidate)) {
+                    clickableAncestorOrSelf(node)?.let { return it }
                 }
             }
         }
 
         // 惰性全树收集（仅在系统索引未命中时构建，覆盖 contentDescription / UCWebView 虚拟节点）
         val allNodes = ArrayList<AccessibilityNodeInfo>()
-        for (root in roots) {
-            collectTreePreOrder(root, allNodes, depth = 0)
-        }
+        collectTreePreOrder(root, allNodes, depth = 0)
 
         // 第一轮 B：全树 DFS 精确相等
         for (candidate in candidates) {
@@ -347,17 +393,15 @@ class PunchAccessibilityService : AccessibilityService() {
         // 第二轮：包含匹配（仅长候选，允许按钮内附带时间/日期/外勤副标题）
         for (candidate in candidates) {
             if (candidate.length < 4) continue
-            for (root in roots) {
-                val found = runCatching {
-                    root.findAccessibilityNodeInfosByText(candidate)
-                }.getOrNull() ?: emptyList()
-                for (node in found) {
-                    if (!hasRenderableBounds(node)) continue
-                    val text = nodeOwnLabel(node)
-                    if (!AccessibilityTextMatcher.matchesContainsLabel(text, candidate)) continue
-                    if (!isPlausibleTarget(text, candidate)) continue
-                    clickableAncestorOrSelf(node)?.let { return it }
-                }
+            val found = runCatching {
+                root.findAccessibilityNodeInfosByText(candidate)
+            }.getOrNull() ?: emptyList()
+            for (node in found) {
+                if (!hasRenderableBounds(node)) continue
+                val text = nodeOwnLabel(node)
+                if (!AccessibilityTextMatcher.matchesContainsLabel(text, candidate)) continue
+                if (!isPlausibleTarget(text, candidate)) continue
+                clickableAncestorOrSelf(node)?.let { return it }
             }
             for (node in allNodes) {
                 if (!hasRenderableBounds(node)) continue
@@ -370,9 +414,7 @@ class PunchAccessibilityService : AccessibilityService() {
 
         // 第三轮：后序遍历容器的子树聚合文本（仅在前两轮均未命中时惰性构建 postOrder）
         val postOrder = ArrayList<AccessibilityNodeInfo>()
-        for (root in roots) {
-            collectTreePostOrder(root, postOrder, depth = 0)
-        }
+        collectTreePostOrder(root, postOrder, depth = 0)
         for (candidate in candidates) {
             if (candidate.length < 4) continue
             for (node in postOrder) {
@@ -385,7 +427,7 @@ class PunchAccessibilityService : AccessibilityService() {
             }
         }
 
-        lastClickDiagnostic = "notFound(roots=" + roots.size + ",nodes=" + allNodes.size + ")"
+        lastClickDiagnostic = "notFound(nodes=" + allNodes.size + ")"
         return null
     }
 
@@ -469,20 +511,41 @@ class PunchAccessibilityService : AccessibilityService() {
     private fun dingTalkRoots(): List<AccessibilityNodeInfo> {
         val result = ArrayList<AccessibilityNodeInfo>()
         val seen = LinkedHashSet<AccessibilityNodeInfo>()
-        val active = rootNodeOrNull()
-        if (active != null && active.packageName?.toString() == DingTalkUi.PACKAGE) {
-            seen.add(active)
-            result.add(active)
-        }
+
+        val dingTalkWinRoots = ArrayList<Pair<Int, AccessibilityNodeInfo>>()
         val allWindows = runCatching { windows }.getOrNull()
         if (allWindows != null) {
             for (win in allWindows) {
                 val root = runCatching { win.root }.getOrNull() ?: continue
-                if (root.packageName?.toString() == DingTalkUi.PACKAGE && seen.add(root)) {
-                    result.add(root)
+                if (root.packageName?.toString() == DingTalkUi.PACKAGE) {
+                    val layer = runCatching { win.layer }.getOrDefault(0)
+                    dingTalkWinRoots.add(layer to root)
                 }
             }
         }
+        // 顶层弹窗（高 layer）排在前面，确保先读取/点击弹窗而非底层考勤页
+        dingTalkWinRoots.sortByDescending { it.first }
+
+        val active = rootNodeOrNull()
+        val activePkg = active?.packageName?.toString()
+        if (active != null && (activePkg == DingTalkUi.PACKAGE ||
+                AccessibilityWindowFilter.shouldIncludeAuxiliaryActiveRoot(
+                    activePkg = activePkg,
+                    selfPkg = packageName,
+                    hasDingTalkWindow = dingTalkWinRoots.isNotEmpty(),
+                ))
+        ) {
+            if (seen.add(active)) {
+                result.add(active)
+            }
+        }
+
+        for ((_, root) in dingTalkWinRoots) {
+            if (seen.add(root)) {
+                result.add(root)
+            }
+        }
+
         if (result.isEmpty() && active != null) {
             result.add(active)
         }
@@ -758,6 +821,27 @@ class PunchAccessibilityService : AccessibilityService() {
     /** 返回键 */
     fun pressBack(): Boolean =
         runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
+}
+
+/** 纯 Kotlin 多窗口过滤辅助（供无障碍服务与 JVM 单元测试共用，不依赖 Android 类） */
+internal object AccessibilityWindowFilter {
+    fun shouldIncludeAuxiliaryActiveRoot(
+        activePkg: String?,
+        selfPkg: String,
+        hasDingTalkWindow: Boolean,
+    ): Boolean {
+        if (!hasDingTalkWindow) return false
+        if (activePkg == DingTalkUi.PACKAGE) return true
+        if (activePkg == null) return true
+        if (activePkg == selfPkg || activePkg == "com.android.systemui" || activePkg == "com.miui.home") {
+            return false
+        }
+        val lower = activePkg.lowercase()
+        if (lower.contains("inputmethod") || lower.contains(".ime") || lower.endsWith("ime")) {
+            return false
+        }
+        return true
+    }
 }
 
 /** 纯 Kotlin 文本匹配辅助（供无障碍服务与 JVM 单元测试共用，不依赖 Android 类） */

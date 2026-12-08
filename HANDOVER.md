@@ -1,6 +1,6 @@
 # 钉钉GO · 开发与维护交接文档（v1.0.0）
 
-> 最后更新：2026-12-02 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
+> 最后更新：2026-12-08 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
 > 仓库：`https://github.com/awll514/DingDingGo.git` · 分支：`master` · 包名：`com.dingdinggo.app` · 版本：`1.0.0`（`versionCode = 1`）
 
 ---
@@ -54,6 +54,9 @@
      - **无障碍 0ms 投递与单遍快照**：`notificationTimeout` 降至 `0`；`PunchAccessibilityService` 新增 `beginPunchSession()` / `endPunchSession()` 执行会话开关（空闲后台零处理，保证零消耗）、`signalTexts` 高价值信号独立缓存（防被 UCWebView 每秒时钟刷新挤出）、`awaitUiUpdateSince()` 事件即时唤醒、`captureSnapshot()` 单遍遍历快照、`hasDingTalkWindow()` 多窗口检测，以及 `findClickableByText()` 系统索引快路径。
      - **预热期极速打卡秒结与毫秒级确认**：`launchDingTalk()` 无障碍在线时取消无谓 `8 秒` 硬等，改为事件驱动探测就绪或实时极速打卡信号；`matchLiveFastPunchEvent()` 实时匹配钉钉通知/横幅并带时效窗口与下班早退红线校验；`holdUntilTarget`（PREWARM）等待期间同步监听实时极速打卡与状态卡完成态，已打完即刻结案（绝不提前点击）；`clickPunchButton()` 与 `verifyResult()` 移除硬编码 `1.5 秒` 等待改为事件驱动 + 复用当轮快照（`extractActualTimeWithPopupCleanup` 附带 `600ms` 短重试）。
      - **状态卡与词表修复**：`DingTalkUi.NOT_DONE_SIGNALS` 补充 `"缺卡"`，修复横排两栏状态卡仅渲染 1 个状态词时第一栏 `CLOCK_IN` 的状态与时间提取，并扩展 `"打卡·成功 09:28"` 与 `"09:28 正常 已打卡"` 格式解析。
+    - **考勤页停留超时弹窗多窗口识别与全链路闭环恢复（2026-12-08，`DingTalkUi.kt` / `PunchAccessibilityService.kt` / `PunchEngine.kt`）**：
+      - **词表与多窗口排序定位**：`SESSION_EXPIRED_DIALOG_SIGNALS` 补充 `"停留时间过长"` / `"退出考勤重新进入"`、`SESSION_EXPIRED_CONFIRM` 扩展至 `"确定"` / `"我知道了"` / `"重新进入"`；`PunchAccessibilityService` 新增 `AccessibilityWindowFilter` 放行辅助弹窗宿主窗口、`dingTalkRoots()` 按 `win.layer` 降序排列确保顶层弹窗优先、新增 `findClickableByTextInMatchingRoot()` 与 `getNodeCenterInScreen()` 精确点击弹窗内按钮而不误点底层考勤页或触发 `uiautomator dump`。
+      - **全链路实时检测与闭环恢复**：新增 `PunchEngine.evaluateVerifyStep()` 纯函数，在 `verifyResult()` 实时窗口文本命中超时弹窗时毫秒级中断 9 秒等待并在 `execute()` 最多 2 轮闭环重进；同步在 `clickPunchButton()` 点击前、`holdUntilTarget` 每轮预热等待、`tryQuickPunchEntry()` 等待循环及 `tapAndVerify()` 补齐弹窗拦截，并在 `dismissSessionExpiredAndLeaveAttendance()` 中分 3 轮递进关窗 + 返回/切回 `LaunchHomeActivity` 兜底 + 清理旧事件残留。
    - **设置页分组结构（`SettingsScreen.kt`）**：
      - 依次为：自动打卡 → 外观 → 打卡时间 → 蓝牙自动打卡 → 公司 Wi-Fi 自动打卡 → 安全 → 通知 → 打卡日志 → 关于（`版本 1.0.0`）→ **调试（「预览钉钉娘悬浮窗」与「预览迟到确认弹窗」）** → **权限与保活**。
 
@@ -81,7 +84,7 @@
 ## 三、开发、测试与验收命令
 
 ```powershell
-# 1. 运行全部单元测试（23 个测试类 / 206 个用例）
+# 1. 运行全部单元测试（23 个测试类 / 208 个用例）
 #    因 AGP 9.x 下 testDebugUnitTest 存在运行时 classpath 缺陷，统一使用该脚本直跑 JUnitCore
 powershell -ExecutionPolicy Bypass -File run-tests.ps1
 

@@ -225,11 +225,60 @@ class PunchResultJudgeTest {
                 "页面停留时间过长,请退出考勤重新进入",
             ),
         )
+        assertNotNull(
+            "真实截图折行（重\\n新进入）与全页文本仍必须命中",
+            com.dingdinggo.app.exec.DingTalkUi.containsSessionExpiredDialog(
+                "广州丰程商贸有限公司 上班09:30 09:24已打卡 下班18:30 未打卡 页面停留时间过长，请退出考勤重\n新进入 取消 确定 12月8日 周二 18:30:09",
+            ),
+        )
         org.junit.Assert.assertFalse(
             "考勤页出现停留超时弹窗时，不能再判为就绪考勤页",
             PunchEngine.isAttendancePage(
                 "上班09:30 09:28已打卡 下班18:30 18:31已打卡 $dialogText",
             ),
         )
+    }
+
+    @Test
+    fun evaluateVerifyStepDetectsSessionExpiredImmediatelyWithoutBeingFooledByStaleHistory() {
+        val expiredLiveText = "上班09:30 09:24已打卡 下班18:30 未打卡 页面停留时间过长，请退出考勤重\n新进入 取消 确定"
+        val decision = PunchEngine.evaluateVerifyStep(
+            liveText = expiredLiveText,
+            combinedBlob = "历史事件 $expiredLiveText",
+            alreadyDoneBefore = false,
+            doneNow = false,
+            kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+        )
+        assertEquals(PunchEngine.VerifyStepDecision.SessionExpired, decision)
+
+        // 恢复重进后 liveText 已干净，哪怕 combinedBlob 里仍残存旧弹窗文案也不能误触发 SessionExpired
+        val recoveredDecision = PunchEngine.evaluateVerifyStep(
+            liveText = "上班09:30 09:24已打卡 下班18:30 未打卡 下班打卡",
+            combinedBlob = "残留缓存 页面停留时间过长，请退出考勤重新进入",
+            alreadyDoneBefore = false,
+            doneNow = false,
+            kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+        )
+        assertEquals(PunchEngine.VerifyStepDecision.Pending, recoveredDecision)
+
+        // 成功信号优先于其他分支
+        val successDecision = PunchEngine.evaluateVerifyStep(
+            liveText = "18:30 下班打卡·成功",
+            combinedBlob = "18:30 下班打卡·成功",
+            alreadyDoneBefore = false,
+            doneNow = true,
+            kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+        )
+        org.junit.Assert.assertTrue(successDecision is PunchEngine.VerifyStepDecision.Success)
+
+        // 失败信号能正确识别
+        val failureDecision = PunchEngine.evaluateVerifyStep(
+            liveText = "不在打卡范围",
+            combinedBlob = "不在打卡范围",
+            alreadyDoneBefore = false,
+            doneNow = false,
+            kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+        )
+        assertEquals(PunchEngine.VerifyStepDecision.Failure("不在打卡范围"), failureDecision)
     }
 }
