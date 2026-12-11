@@ -83,6 +83,10 @@ class PunchAccessibilityService : AccessibilityService() {
     @Volatile
     private var activeMonitoring: Boolean = false
 
+    /** 最近一次收到的钉钉 Activity 类名（辅助排除主界面/通知列表，过滤瞬态弹窗类名） */
+    @Volatile
+    private var currentDingTalkActivity: String? = null
+
     private val eventSeq = AtomicLong(0L)
     private val _eventVersion = MutableStateFlow(0L)
 
@@ -136,6 +140,15 @@ class PunchAccessibilityService : AccessibilityService() {
 
         // 后台零消耗红线：非打卡执行会话期间不处理事件、不读 source、不分配对象
         if (!activeMonitoring) return
+
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val cls = event.className?.toString().orEmpty()
+            if ((cls.startsWith("com.alibaba.") || cls.startsWith("com.dingtalk.")) &&
+                !isTransientOverlayClassName(cls)
+            ) {
+                currentDingTalkActivity = cls
+            }
+        }
 
         // 汇总本事件里所有文本，作为"界面快照"（覆盖普通文本、Notification/Toast 横幅及弹窗容器子树）
         val builder = StringBuilder()
@@ -199,6 +212,16 @@ class PunchAccessibilityService : AccessibilityService() {
     private fun isHighValueSignal(text: String): Boolean =
         HIGH_VALUE_SIGNAL_KEYWORDS.any { text.contains(it) }
 
+    private fun isTransientOverlayClassName(className: String): Boolean =
+        className.contains("Dialog", ignoreCase = true) ||
+            className.contains("Popup", ignoreCase = true) ||
+            className.contains("Toast", ignoreCase = true) ||
+            className.contains("Menu", ignoreCase = true) ||
+            className.contains("Sheet", ignoreCase = true)
+
+    /** 最近一次收到的钉钉 Activity 类名（仅用于辅助排除主界面/通知列表，过滤系统弹窗类名） */
+    fun currentDingTalkActivityName(): String? = currentDingTalkActivity
+
     /** 有界收集事件源节点文本，避免遗漏顶部横幅容器子节点文案 */
     private fun collectBoundedSourceText(
         root: AccessibilityNodeInfo,
@@ -236,6 +259,7 @@ class PunchAccessibilityService : AccessibilityService() {
     /** 开始一次打卡执行会话：清空历史缓存并开启事件监听与即时唤醒 */
     fun beginPunchSession() {
         resetTextHistory()
+        currentDingTalkActivity = null
         activeMonitoring = true
         _eventVersion.value = eventSeq.incrementAndGet()
     }

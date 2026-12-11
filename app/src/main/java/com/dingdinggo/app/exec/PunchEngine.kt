@@ -660,30 +660,93 @@ class PunchEngine(private val context: Context) {
             return !requireExplicitShift
         }
 
+        private val NOTIFICATION_PUNCH_PHRASE_REGEX = Regex(
+            "(?:上班|下班)打卡(?:[·•.\\s]*(?:已?成功|失败|迟到|早退|异常|正常)|提醒)"
+        )
+
+        /**
+         * 判断文本是否包含钉钉主界面（消息 / 工作台 / 通讯录等底部导航或消息页顶部快捷栏）特征。
+         *
+         * 钉钉主界面（LaunchHomeActivity）无论消息列表中出现什么聊天/工作通知摘要
+         *（例如「考勤打卡：09:31 上班打卡·成功」「下班打卡提醒」「已打卡」等），
+         * 都绝不能被判定为考勤打卡页（TheOneActivityMainTask）。
+         */
+        internal fun isDingTalkMainScreen(text: String): Boolean {
+            if (text.isEmpty()) return false
+            val hasWorkTab = text.contains("工作台")
+            val hasMsgTab = text.contains("消息")
+            val hasContactsOrCollab = text.contains("通讯录") ||
+                text.contains("协作") ||
+                text.contains("文档") ||
+                text.contains("发现")
+            if (hasWorkTab && (hasMsgTab || hasContactsOrCollab)) return true
+            if (hasMsgTab && text.contains("通讯录")) return true
+            if (text.contains("日历") && text.contains("待办") && text.contains("通话")) return true
+            return false
+        }
+
+        /** 是否具备考勤页独有的强结构证据（用于抵御通知横幅或历史消息文案干扰） */
+        internal fun hasStrongAttendanceStructure(text: String): Boolean {
+            if (text.isEmpty()) return false
+            if (DingTalkUi.containsAlreadyPunchedDialog(text) != null) return true
+            if (text.contains("未进入考勤范围") ||
+                text.contains("可外勤打卡") ||
+                text.contains("如需内勤打卡") ||
+                text.contains("已进入考勤范围")
+            ) {
+                return true
+            }
+            val hasIn = text.contains("上班")
+            val hasOut = text.contains("下班")
+            return hasIn && hasOut && (
+                text.contains("已打卡") ||
+                    text.contains("未打卡") ||
+                    text.contains("缺卡") ||
+                    text.contains("更新打卡")
+                )
+        }
+
+        private fun hasStandalonePunchButtonText(text: String): Boolean {
+            val normalized = DingTalkUi.normalizeSeparators(text)
+            val cleaned = NOTIFICATION_PUNCH_PHRASE_REGEX.replace(normalized, " ")
+            return cleaned.contains("上班打卡") || cleaned.contains("下班打卡")
+        }
+
+        /** 判断 Activity 类名是否明确属于钉钉主界面或工作通知列表（绝非考勤页） */
+        internal fun isNonAttendanceActivity(activityClassName: String?): Boolean {
+            if (activityClassName.isNullOrBlank()) return false
+            return activityClassName.endsWith(".LaunchHomeActivity") ||
+                activityClassName == "com.alibaba.android.rimet.biz.LaunchHomeActivity" ||
+                activityClassName.endsWith(".EnterpriseOAListActivity")
+        }
+
         /** 判断当前页面文本是否属于考勤打卡页（含弹窗遮挡态，纯函数可单测） */
         internal fun isAttendancePage(text: String): Boolean {
             if (text.isEmpty()) return false
             if (DingTalkUi.containsSessionExpiredDialog(text) != null) return false
 
-            // 推送格式是 "考勤打卡: 11-11 考勤全部正常"，特征是「考勤打卡」后紧跟冒号。
+            // 1. 钉钉主界面（消息 / 工作台 / 通讯录 / 顶部快捷栏）无论预览文案如何，一律非考勤页
+            if (isDingTalkMainScreen(text)) return false
+
+            // 2. 工作通知列表页（EnterpriseOAListActivity）若无考勤页强结构，一律非考勤页
+            if (text.contains("工作通知") && !hasStrongAttendanceStructure(text)) return false
+
+            // 3. 推送摘要格式如 "考勤打卡: 11-11 考勤全部正常" / "考勤打卡：09:31 上班打卡·成功"
             if (text.contains("考勤打卡:") || text.contains("考勤打卡：")) {
-                val strong = text.contains("上班打卡") || text.contains("下班打卡") ||
-                    text.contains("未进入考勤范围") || text.contains("可外勤打卡") ||
-                    DingTalkUi.containsAlreadyPunchedDialog(text) != null
-                if (!strong) return false
+                if (!hasStrongAttendanceStructure(text)) return false
             }
 
             if (DingTalkUi.containsAlreadyPunchedDialog(text) != null) return true
-            if (text.contains("上班打卡") || text.contains("下班打卡")) return true
+            if (hasStandalonePunchButtonText(text)) return true
 
             val hasIn = text.contains("上班")
             val hasOut = text.contains("下班")
             val hasDone = text.contains("已打卡")
-            if (hasIn && hasOut && hasDone) return true
+            if (hasIn && hasOut && (hasDone || text.contains("未打卡") || text.contains("缺卡"))) return true
             if ((hasIn || hasOut) && text.contains("更新打卡")) return true
 
             if (text.contains("未进入考勤范围") || text.contains("可外勤打卡") ||
-                text.contains("如需内勤打卡")
+                text.contains("如需内勤打卡") || text.contains("已进入考勤范围")
             ) {
                 return true
             }
@@ -1331,7 +1394,58 @@ class PunchEngine(private val context: Context) {
             }
 
             // ---- 6. 点击打卡（保留进入考勤页期间触发的极速打卡横幅，不再在点击前清空） ----
-            val clicked = clickPunchButton(kind, pref, alreadyDoneBefore)
+            var effectiveAlreadyDoneBefore = alreadyDoneBefore
+            var clicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore)
+
+            if (!clicked) {
+                // 若点击失败时已不在考勤页（如预热/切换期间退回钉钉主界面），补走一次重新导航并重试点击
+                tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
+                val currentSnap = PunchAccessibilityService.get()?.captureSnapshot()
+                val immediateEvidence = checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, currentSnap)
+                if (immediateEvidence == null) {
+                    val currentText = currentSnap?.fullText ?: readCurrentPageText()
+                    if (!looksLikeAttendancePage(currentText)) {
+                        log("点击打卡按钮失败且当前不在考勤页，尝试重新导航进入考勤页并补点一次")
+                        if (navigateToAttendance(pref)) {
+                            tryFinishAlreadyDoneOrFastPunch(kind, targetAt)?.let { return it }
+                            val renavGuard = checkSafetyGate(
+                                kind = kind,
+                                scheduledTargetAt = targetAt,
+                                earlyWindowMs = earlyWindowMs,
+                                allowAnyEarlyClockIn = allowAnyEarlyClockIn,
+                                allowLate = allowLate,
+                                pref = pref,
+                            )
+                            if (renavGuard != null) return renavGuard
+
+                            val reSnap = PunchAccessibilityService.get()?.captureSnapshot()
+                            val reDone = if (reSnap != null) {
+                                isTargetDone(reSnap, kind)
+                            } else {
+                                readTargetDoneState(kind)
+                            }
+                            if (reDone) {
+                                ControlHudOverlay.hide()
+                                val actual = extractActualTimeWithPopupCleanup(kind, initialSnapshot = reSnap)
+                                val evidence = "重新进入考勤页后目标时段已是已打卡状态"
+                                log("判定成功，依据: " + evidence + (actual?.let { "（真实时间=" + it.displayText + "）" } ?: ""))
+                                return PunchResult(
+                                    success = true,
+                                    stage = PunchStage.FINISH,
+                                    message = "该时段已完成打卡（钉钉极速打卡）",
+                                    evidence = evidence,
+                                    trace = trace.toList(),
+                                    channelUsed = channelUsed,
+                                    actualAt = actual?.millis ?: 0L,
+                                    actualTimeText = actual?.displayText,
+                                )
+                            }
+                            effectiveAlreadyDoneBefore = reDone
+                            clicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore)
+                        }
+                    }
+                }
+            }
 
             if (!clicked) {
                 // 点不到按钮时事件驱动短窗口检测：覆盖基线后极速打卡抢先完成、两条顶部横幅覆写或 H5 状态刷新
@@ -1344,7 +1458,7 @@ class PunchEngine(private val context: Context) {
                     val seenVersion = currentSvc?.currentEventVersion() ?: 0L
                     val snap = currentSvc?.captureSnapshot()
                     fastSnap = snap
-                    fastEvidence = checkQuickPunchOrDone(kind, alreadyDoneBefore, snap)
+                    fastEvidence = checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, snap)
                     if (fastEvidence != null) break
                     val remain = deadline - System.currentTimeMillis()
                     if (remain <= 0L) break
@@ -1370,7 +1484,7 @@ class PunchEngine(private val context: Context) {
             }
 
             // ---- 7. 确认结果（事件驱动，唯一成功依据；命中停留超时弹窗时立即闭环恢复并重打） ----
-            var verified = verifyResult(kind, alreadyDoneBefore)
+            var verified = verifyResult(kind, effectiveAlreadyDoneBefore)
             var recoveryAttempts = 0
             while (recoveryAttempts < 2 && (verified is VerifyOutcome.SessionExpired ||
                     (verified == null && DingTalkUi.containsSessionExpiredDialog(readCurrentPageText()) != null))
@@ -1387,7 +1501,7 @@ class PunchEngine(private val context: Context) {
                 } else {
                     readTargetDoneState(kind)
                 }
-                if (recoveredDone && !alreadyDoneBefore) {
+                if (recoveredDone && !effectiveAlreadyDoneBefore) {
                     verified = VerifyOutcome.Success("退出重进考勤页后状态卡显示已打卡", recoveredSnap)
                     break
                 } else if (!recoveredDone) {
@@ -1400,12 +1514,12 @@ class PunchEngine(private val context: Context) {
                         pref = pref,
                     )
                     if (retryGuard != null) return retryGuard
-                    val reClicked = clickPunchButton(kind, pref, alreadyDoneBefore)
+                    val reClicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore)
                     verified = if (reClicked) {
-                        verifyResult(kind, alreadyDoneBefore)
+                        verifyResult(kind, effectiveAlreadyDoneBefore)
                     } else {
                         val s = PunchAccessibilityService.get()?.captureSnapshot()
-                        checkQuickPunchOrDone(kind, alreadyDoneBefore, s)?.let { VerifyOutcome.Success(it, s) }
+                        checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, s)?.let { VerifyOutcome.Success(it, s) }
                     }
                 }
             }
@@ -2286,7 +2400,17 @@ class PunchEngine(private val context: Context) {
 
         // ---- 路径 B：工作台 → 考勤打卡 ----
         // 工作台本身列有“日志/审批/请假/汇报工作”等应用图标，不可用 WRONG_PAGE_MARKERS 误拒工作台
-        if (tapAndVerify(service, DingTalkUi.TAB_WORK, "工作台 tab", checkWrongPage = false)) {
+        val enteredWorkTab = tapAndVerify(service, DingTalkUi.TAB_WORK, "工作台 tab", checkWrongPage = false)
+        val alreadyOnWorkTab = if (!enteredWorkTab) {
+            val curText = service.readAllText()
+            curText.contains("考勤打卡") && !curText.contains("考勤打卡:") && !curText.contains("考勤打卡：")
+        } else {
+            false
+        }
+        if (alreadyOnWorkTab) {
+            log("当前已在工作台页，直接查找考勤入口")
+        }
+        if (enteredWorkTab || alreadyOnWorkTab) {
             repeat(MAX_RETRY) { attempt ->
                 dismissPopups(service)
                 if (tapAndVerify(service, DingTalkUi.ENTRY_ATTENDANCE, "考勤入口")) {
@@ -2509,9 +2633,18 @@ class PunchEngine(private val context: Context) {
      */
     private fun looksLikeAttendancePage(text: String): Boolean {
         if (text.isEmpty()) return false
+        val act = PunchAccessibilityService.get()?.currentDingTalkActivityName()
+        if (isNonAttendanceActivity(act) && !hasStrongAttendanceStructure(text)) {
+            log("当前顶层 Activity 为非考勤页（" + act + "），不判定为考勤页")
+            return false
+        }
         val ok = isAttendancePage(text)
-        if (!ok && (text.contains("考勤打卡:") || text.contains("考勤打卡："))) {
-            log("疑似消息列表推送（含考勤打卡:），不判定为考勤页")
+        if (!ok) {
+            if (isDingTalkMainScreen(text)) {
+                log("当前处于钉钉主界面，不判定为考勤页")
+            } else if (text.contains("考勤打卡:") || text.contains("考勤打卡：")) {
+                log("疑似消息列表推送（含考勤打卡:），不判定为考勤页")
+            }
         }
         return ok
     }

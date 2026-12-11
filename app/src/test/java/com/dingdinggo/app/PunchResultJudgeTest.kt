@@ -281,4 +281,71 @@ class PunchResultJudgeTest {
         )
         assertEquals(PunchEngine.VerifyStepDecision.Failure("不在打卡范围"), failureDecision)
     }
+
+    @Test
+    fun mainScreenWithPunchNotificationPreviewIsNotAttendancePage() {
+        val mainWithMorningSuccess =
+            "消息 协作 工作台 通讯录 日历 待办 打卡 通话 工作通知 考勤打卡：09:31 上班打卡·成功"
+        org.junit.Assert.assertTrue(PunchEngine.isDingTalkMainScreen(mainWithMorningSuccess))
+        org.junit.Assert.assertFalse(
+            "主界面含「考勤打卡：09:31 上班打卡·成功」绝不能误判为考勤页",
+            PunchEngine.isAttendancePage(mainWithMorningSuccess),
+        )
+
+        val mainWithLatePreview =
+            "消息 工作台 通讯录 日历 待办 打卡 通话 考勤打卡：09:31 上班打卡·迟到"
+        org.junit.Assert.assertFalse(PunchEngine.isAttendancePage(mainWithLatePreview))
+
+        val mainWithClockOutSuccess =
+            "消息 工作台 通讯录 考勤打卡：18:30 下班打卡·成功"
+        org.junit.Assert.assertFalse(PunchEngine.isAttendancePage(mainWithClockOutSuccess))
+
+        val mainWithChatKeywords =
+            "消息 协作 工作台 通讯录 下班打卡提醒 上班 09:30 已打卡 下班 18:30"
+        org.junit.Assert.assertFalse(PunchEngine.isAttendancePage(mainWithChatKeywords))
+
+        val workNoticeList =
+            "工作通知 09:31 上班打卡·成功 查看详情 18:30 下班打卡·成功"
+        org.junit.Assert.assertFalse(PunchEngine.isAttendancePage(workNoticeList))
+
+        org.junit.Assert.assertFalse(
+            PunchEngine.isAttendancePage("考勤打卡：09:31 上班打卡·成功"),
+        )
+        org.junit.Assert.assertFalse(
+            PunchEngine.isAttendancePage("考勤打卡: 18:25 下班打卡提醒"),
+        )
+    }
+
+    @Test
+    fun realAttendancePageIsStillRecognizedEvenWithNotificationBanner() {
+        val normalAttendance =
+            "考勤打卡 上班09:30 未打卡 下班18:30 未打卡 上班打卡 09:29:55 已进入考勤范围 打卡 统计 设置"
+        org.junit.Assert.assertFalse(PunchEngine.isDingTalkMainScreen(normalAttendance))
+        org.junit.Assert.assertTrue(PunchEngine.isAttendancePage(normalAttendance))
+
+        val attendanceWithHeadsUpBanner =
+            "考勤打卡：09:21 极速打卡·成功 上班09:30 09:21已打卡 下班18:30 未打卡 下班打卡 18:30:02"
+        org.junit.Assert.assertTrue(PunchEngine.isAttendancePage(attendanceWithHeadsUpBanner))
+
+        val outdoorAttendance =
+            "上班09:30 09:19已打卡 下班18:30 未打卡 外勤 下班打卡 未进入考勤范围，可外勤打卡"
+        org.junit.Assert.assertTrue(PunchEngine.isAttendancePage(outdoorAttendance))
+
+        org.junit.Assert.assertTrue(PunchEngine.isAttendancePage("上班打卡 09:29:58"))
+        org.junit.Assert.assertTrue(PunchEngine.isAttendancePage("下班打卡 18:30:05"))
+    }
+
+    @Test
+    fun nonAttendanceActivityDetection() {
+        org.junit.Assert.assertTrue(
+            PunchEngine.isNonAttendanceActivity("com.alibaba.android.rimet.biz.LaunchHomeActivity"),
+        )
+        org.junit.Assert.assertTrue(
+            PunchEngine.isNonAttendanceActivity("com.alibaba.android.dingtalkim.activities.EnterpriseOAListActivity"),
+        )
+        org.junit.Assert.assertFalse(
+            PunchEngine.isNonAttendanceActivity("com.alibaba.lightapp.runtime.ariver.TheOneActivityMainTask"),
+        )
+        org.junit.Assert.assertFalse(PunchEngine.isNonAttendanceActivity(null))
+    }
 }
