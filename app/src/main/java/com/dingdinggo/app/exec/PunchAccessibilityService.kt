@@ -193,16 +193,23 @@ class PunchAccessibilityService : AccessibilityService() {
         val snapshot = builder.toString().trim()
         if (snapshot.isNotEmpty()) {
             _lastScreenText.value = snapshot
-            val last = recentTexts.lastOrNull()
-            if (last != snapshot) {
-                recentTexts.add(snapshot)
-                while (recentTexts.size > MAX_RECENT) recentTexts.removeAt(0)
-            }
-            if (isNotificationEvent || isHighValueSignal(snapshot)) {
-                val lastSignal = signalTexts.lastOrNull()
-                if (lastSignal != snapshot) {
-                    signalTexts.add(snapshot)
-                    while (signalTexts.size > MAX_SIGNALS) signalTexts.removeAt(0)
+            if (AccessibilityWindowFilter.shouldCacheAccessibilityEvent(
+                    isNotificationEvent = isNotificationEvent,
+                    activityClassName = currentDingTalkActivity,
+                    snapshot = snapshot,
+                )
+            ) {
+                val last = recentTexts.lastOrNull()
+                if (last != snapshot) {
+                    recentTexts.add(snapshot)
+                    while (recentTexts.size > MAX_RECENT) recentTexts.removeAt(0)
+                }
+                if (isNotificationEvent || isHighValueSignal(snapshot)) {
+                    val lastSignal = signalTexts.lastOrNull()
+                    if (lastSignal != snapshot) {
+                        signalTexts.add(snapshot)
+                        while (signalTexts.size > MAX_SIGNALS) signalTexts.removeAt(0)
+                    }
                 }
             }
         }
@@ -741,7 +748,7 @@ class PunchAccessibilityService : AccessibilityService() {
         val t = runCatching { node.text?.toString() }.getOrNull().orEmpty().trim()
         val d = runCatching { node.contentDescription?.toString() }.getOrNull().orEmpty().trim()
         if (t.isNotEmpty()) fullTextSb.append(t).append(' ')
-        if (d.isNotEmpty()) fullTextSb.append(d).append(' ')
+        if (d.isNotEmpty() && d != t) fullTextSb.append(d).append(' ')
 
         val line = when {
             t.isNotEmpty() && d.isNotEmpty() && t != d -> "$t $d"
@@ -814,8 +821,10 @@ class PunchAccessibilityService : AccessibilityService() {
 
     private fun collectText(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int) {
         if (node == null || depth > 64) return
-        node.text?.toString()?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
-        node.contentDescription?.toString()?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+        val t = node.text?.toString().orEmpty().trim()
+        val d = node.contentDescription?.toString().orEmpty().trim()
+        if (t.isNotEmpty()) sb.append(t).append(' ')
+        if (d.isNotEmpty() && d != t) sb.append(d).append(' ')
         for (i in 0 until node.childCount) {
             collectText(node.getChild(i), sb, depth + 1)
         }
@@ -864,6 +873,30 @@ internal object AccessibilityWindowFilter {
         if (lower.contains("inputmethod") || lower.contains(".ime") || lower.endsWith("ime")) {
             return false
         }
+        return true
+    }
+
+    /**
+     * 判断一条无障碍事件文本是否应写入 recentTexts / signalTexts 历史缓存。
+     *
+     * 真实系统通知（TYPE_NOTIFICATION_STATE_CHANGED）放行并交由上层时效校验把关；
+     * 非通知类的主界面、工作通知列表及消息预览（如上午的「考勤打卡：09:30 极速打卡·成功」）
+     * 严禁写入事件缓存，避免在下午进入考勤页后污染结果判定。
+     */
+    fun shouldCacheAccessibilityEvent(
+        isNotificationEvent: Boolean,
+        activityClassName: String?,
+        snapshot: String,
+    ): Boolean {
+        if (snapshot.isBlank()) return false
+        if (isNotificationEvent) return true
+        if (PunchEngine.isDingTalkMainScreen(snapshot)) return false
+        if (PunchEngine.isNonAttendanceActivity(activityClassName) &&
+            !PunchEngine.hasStrongAttendanceStructure(snapshot)
+        ) {
+            return false
+        }
+        if (PunchEngine.isMessagePreviewOnly(snapshot)) return false
         return true
     }
 }

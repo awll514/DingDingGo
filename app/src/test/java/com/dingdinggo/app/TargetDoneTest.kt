@@ -357,4 +357,29 @@ class TargetDoneTest {
             PunchEngine.isTargetDone(genericDialog, PunchKind.CLOCK_OUT),
         )
     }
+
+    @Test
+    fun duplicatedTimedDoneTextInTwoColumnCardDoesNotLeakToClockOut() {
+        val dupClockInOnly = "上班09:30 下班18:30 09:30已打卡 09:30已打卡"
+        assertTrue(
+            "同节点/父子节点重复采集出的上午 09:30已打卡 应仍判上班完成",
+            PunchEngine.isTargetDone(dupClockInOnly, PunchKind.CLOCK_IN),
+        )
+        assertFalse(
+            "重复采集出的上午 09:30已打卡 绝不可误判成第 2 栏下班已完成",
+            PunchEngine.isTargetDone(dupClockInOnly, PunchKind.CLOCK_OUT),
+        )
+
+        val dupClockInWithPendingOut = "上班09:30 下班18:30 09:30已打卡 09:30已打卡 未打卡"
+        assertTrue(PunchEngine.isTargetDone(dupClockInWithPendingOut, PunchKind.CLOCK_IN))
+        assertFalse(PunchEngine.isTargetDone(dupClockInWithPendingOut, PunchKind.CLOCK_OUT))
+
+        val bothPending = "上班09:30 下班18:30 未打卡 未打卡"
+        assertFalse(PunchEngine.isTargetDone(bothPending, PunchKind.CLOCK_IN))
+        assertFalse(PunchEngine.isTargetDone(bothPending, PunchKind.CLOCK_OUT))
+
+        val bothDoneDuplicated = "上班09:30 下班18:30 09:30已打卡 09:30已打卡 18:30已打卡 18:30已打卡"
+        assertTrue(PunchEngine.isTargetDone(bothDoneDuplicated, PunchKind.CLOCK_IN))
+        assertTrue(PunchEngine.isTargetDone(bothDoneDuplicated, PunchKind.CLOCK_OUT))
+    }
 }

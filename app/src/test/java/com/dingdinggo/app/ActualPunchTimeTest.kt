@@ -205,4 +205,65 @@ class ActualPunchTimeTest {
         org.junit.Assert.assertTrue(PunchEngine.isDingTalkUiReady("上班09:30 09:28已打卡 下班18:30 未打卡"))
         org.junit.Assert.assertTrue(PunchEngine.isDingTalkUiReady("页面停留时间过长，请退出考勤重新进入 取消 确定"))
     }
+
+    @Test
+    fun afternoonClockOutNeverExtractsStaleMorningNoticeOrScheduledHeaderTime() {
+        val afternoonNow = refMillis(18, 30)
+        val morningNotice = "工作通知:广州丰程商贸有限公司 [14条]考勤打卡：09:30 极速打卡·成功"
+        val liveAttendance = "上班09:30 09:30已打卡 下班18:30 未打卡 下班打卡"
+        val res = PunchEngine.extractActualPunchTime(
+            blob = "$morningNotice\n$liveAttendance",
+            lines = listOf("上班09:30", "09:30已打卡", "下班18:30", "未打卡", morningNotice),
+            kind = PunchKind.CLOCK_OUT,
+            referenceMillis = afternoonNow,
+            requireFreshBanner = true,
+        )
+        assertNull("下午下班未打卡时，绝不可从上午 09:30 极速打卡通知抽出 09:30", res)
+
+        // 无「未打卡」文字时，绝不可跨「下班」误抓表头计划时间 18:30
+        val noNotDonePage = "上班09:30 09:30已打卡 下班18:30 下班打卡"
+        assertNull(
+            "已打卡后紧跟「下班18:30」时，绝不可误将表头 18:30 抽出为下班实际打卡时间",
+            PunchEngine.extractActualPunchTime(
+                blob = noNotDonePage,
+                lines = listOf(noNotDonePage),
+                kind = PunchKind.CLOCK_OUT,
+                referenceMillis = afternoonNow,
+                requireFreshBanner = true,
+            ),
+        )
+
+        // blob 同时含上午成功横幅与下班状态卡时，下班卡绝不可抽出上午 09:30
+        val mixedWithMorningBanner = "09:30 上班打卡·成功\n上班09:30 09:30已打卡 下班18:30 未打卡"
+        assertNull(
+            PunchEngine.extractActualPunchTime(
+                blob = mixedWithMorningBanner,
+                lines = listOf("09:30 上班打卡·成功", "上班09:30 09:30已打卡 下班18:30 未打卡"),
+                kind = PunchKind.CLOCK_OUT,
+                referenceMillis = afternoonNow,
+            ),
+        )
+
+        // 上午与下午成功横幅并存时，下班卡必须抽出 18:30 而非 09:30
+        val bothBanners = "09:30 上班打卡·成功 18:30 下班打卡·成功"
+        assertEquals(
+            "18:30",
+            PunchEngine.extractActualPunchTime(
+                blob = bothBanners,
+                lines = listOf(bothBanners),
+                kind = PunchKind.CLOCK_OUT,
+                referenceMillis = afternoonNow,
+            )?.displayText,
+        )
+
+        // 重复采集两栏状态卡时，上班应抽出 09:30，下班必须为 null
+        val dupTwoCol = "上班09:30 下班18:30 09:30已打卡 09:30已打卡"
+        assertEquals(
+            "09:30",
+            PunchEngine.extractActualPunchTime(dupTwoCol, emptyList(), PunchKind.CLOCK_IN, refMillis(9, 30))?.displayText,
+        )
+        assertNull(
+            PunchEngine.extractActualPunchTime(dupTwoCol, emptyList(), PunchKind.CLOCK_OUT, afternoonNow),
+        )
+    }
 }

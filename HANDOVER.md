@@ -1,6 +1,6 @@
 # 钉钉GO · 开发与维护交接文档（v1.0.0）
 
-> 最后更新：2026-12-11 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
+> 最后更新：2026-12-12 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
 > 仓库：`https://github.com/awll514/DingDingGo.git` · 分支：`master` · 包名：`com.dingdinggo.app` · 版本：`1.0.0`（`versionCode = 1`）
 
 ---
@@ -61,6 +61,11 @@
      - `isAttendancePage()` 新增 `isDingTalkMainScreen()` 硬排除钉钉主界面（底部 `消息`/`工作台`/`通讯录` 及顶部 `日历`/`待办`/`通话`），并排除 `工作通知` 列表与 `考勤打卡：` 消息预览中的 `上班打卡·成功`/`上班打卡·迟到`/`下班打卡提醒` 等通知短语（仅在具备 `hasStrongAttendanceStructure()` 强结构时放行）；
      - `PunchAccessibilityService` 在打卡会话内跟踪 `currentDingTalkActivity`（过滤瞬态弹窗类名），`looksLikeAttendancePage()` 对 `LaunchHomeActivity`/`EnterpriseOAListActivity` 增加二次防线；
      - `navigateWithAccessibility()` 支持已在工作台页时直接查找考勤入口；`execute()` 在 `clickPunchButton` 失败且检测到已不在考勤页时自动补走一次重导航并重过安全闸门后补点。
+   - **上午极速打卡消息预览与重复状态卡误判为下午下班打卡修复（2026-12-12，`PunchAccessibilityService.kt` / `PunchEngine.kt`）**：
+     - `AccessibilityWindowFilter.shouldCacheAccessibilityEvent()` 过滤非通知类的钉钉主界面、工作通知列表及消息预览（如上午的 `考勤打卡：09:30 极速打卡·成功`），避免写入 `recentTexts`/`signalTexts`；导航进入考勤页成功后先做一次带时效校验的 `tryFinishFromLiveFastPunch`，随即 `resetEventHistoryOnly()` 清理导航前历史事件；
+     - `PunchEngine.findValidSuccessSignal()` 与 `judgeResult()` / `evaluateVerifyStep()` 透传 `nowMillis`/`targetAt`，逆序逐行校验，匹配通用成功词前剔除对侧班次成功短语，并对带时间戳信号强制 `[-2min, +5min]` 近期时效与下班红线校验；
+     - `extractActualPunchTime()` 移除 `BANNER_TIME_AFTER_REGEX` 中的裸 `已打卡` 并禁止跨「上班/下班」匹配、按匹配片段过滤班次，且快照提取开启 `requireFreshBanner = true`；
+     - `collectSnapshot()` / `collectText()` 对同节点 `text == contentDescription` 去重，`isTargetDone()` / `extractStatusCardTime()` 两栏横排分支通过 `dedupeAdjacentTimedDoneHits()` 防止重复采集的 `09:30已打卡` 串味到第 2 栏下班卡。
    - **设置页分组结构（`SettingsScreen.kt`）**：
      - 依次为：自动打卡 → 外观 → 打卡时间 → 蓝牙自动打卡 → 公司 Wi-Fi 自动打卡 → 安全 → 通知 → 打卡日志 → 关于（`版本 1.0.0`）→ **调试（「预览钉钉娘悬浮窗」与「预览迟到确认弹窗」）** → **权限与保活**。
 
@@ -88,7 +93,7 @@
 ## 三、开发、测试与验收命令
 
 ```powershell
-# 1. 运行全部单元测试（23 个测试类 / 211 个用例）
+# 1. 运行全部单元测试（23 个测试类 / 216 个用例）
 #    因 AGP 9.x 下 testDebugUnitTest 存在运行时 classpath 缺陷，统一使用该脚本直跑 JUnitCore
 powershell -ExecutionPolicy Bypass -File run-tests.ps1
 

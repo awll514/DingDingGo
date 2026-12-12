@@ -165,15 +165,17 @@ class PunchEngine(private val context: Context) {
                 val prevOther = if (idx > 0) blob.lastIndexOf(otherKey, idx - 1) else -1
                 if (prevOther >= 0 && idx - prevOther <= 40) {
                     val gap = blob.substring(prevOther + otherKey.length, idx)
-                    if (findOrderedStatusTokens(gap).isEmpty()) {
+                    if (findOrderedStatusHits(gap).isEmpty()) {
                         val tailEnd = minOf(blob.length, idx + key.length + 120)
-                        val tokens = findOrderedStatusTokens(blob.substring(idx + key.length, tailEnd))
-                        if (tokens.size >= 2) {
-                            if (tokens[1]) return true
+                        val hits = dedupeAdjacentTimedDoneHits(
+                            findOrderedStatusHits(blob.substring(idx + key.length, tailEnd)),
+                        )
+                        if (hits.size >= 2) {
+                            if (hits[1].done) return true
                             from = idx + key.length
                             continue
                         }
-                        if (tokens.size == 1) {
+                        if (hits.size == 1) {
                             // 两栏表头后目前只渲染出一个状态词，归属通常属于第一栏，不能越界误判第二栏已完成
                             from = idx + key.length
                             continue
@@ -190,12 +192,14 @@ class PunchEngine(private val context: Context) {
 
                 if (otherIdx >= idx + key.length &&
                     otherIdx - idx <= 40 &&
-                    findOrderedStatusTokens(slice).isEmpty()
+                    findOrderedStatusHits(slice).isEmpty()
                 ) {
                     val tailEnd = minOf(blob.length, otherIdx + otherKey.length + 120)
-                    val tokens = findOrderedStatusTokens(blob.substring(otherIdx + otherKey.length, tailEnd))
-                    if (tokens.size >= 2 || (tokens.size == 1 && kind == PunchKind.CLOCK_IN)) {
-                        if (tokens[0]) return true
+                    val hits = dedupeAdjacentTimedDoneHits(
+                        findOrderedStatusHits(blob.substring(otherIdx + otherKey.length, tailEnd)),
+                    )
+                    if (hits.size >= 2 || (hits.size == 1 && kind == PunchKind.CLOCK_IN)) {
+                        if (hits[0].done) return true
                         from = otherIdx + otherKey.length
                         continue
                     }
@@ -239,9 +243,25 @@ class PunchEngine(private val context: Context) {
         private val BANNER_TIME_AFTER_REGEX = Regex(
             "(?:上班极速打卡|下班极速打卡|极速上班打卡|极速下班打卡|极速打卡[·•.\\s]*(?:已?成功|已完成)|" +
                 "已为您(?:极速|成功)?打卡|上班打卡[·•.\\s]*已?成功|下班打卡[·•.\\s]*已?成功|" +
-                "打卡[·•.\\s]*(?:已?成功|已完成)|打卡时间|已打卡)" +
-                "\\s*[:：\\s]*(?:[^\\d\\n]{0,8}\\s*)?([01]?\\d|2[0-3]):([0-5]\\d)(?::([0-5]\\d))?" +
+                "打卡[·•.\\s]*(?:已?成功|已完成)|打卡时间)" +
+                "\\s*[:：\\s]*(?:[^\\d\\n上下班]{0,8}\\s*)?([01]?\\d|2[0-3]):([0-5]\\d)(?::([0-5]\\d))?" +
                 "(?!\\s*(?:未打卡|尚未打卡))"
+        )
+
+        private val CLOCK_IN_SUCCESS_PHRASES = listOf(
+            "上班极速打卡·成功",
+            "上班极速打卡成功",
+            "极速上班打卡成功",
+            "上班打卡·已成功",
+            "上班打卡·成功",
+        )
+
+        private val CLOCK_OUT_SUCCESS_PHRASES = listOf(
+            "下班极速打卡·成功",
+            "下班极速打卡成功",
+            "极速下班打卡成功",
+            "下班打卡·已成功",
+            "下班打卡·成功",
         )
 
         /** 实时极速打卡事件匹配结果（不依赖 Android/协程，供 JVM 单测直接覆盖） */
@@ -320,8 +340,9 @@ class PunchEngine(private val context: Context) {
             lines: List<String> = emptyList(),
             kind: PunchKind,
             referenceMillis: Long,
+            requireFreshBanner: Boolean = false,
         ): ExtractedPunchTime? {
-            // 1) 状态卡明确带班次的已打卡时间（最准确）
+            // 1) 状态卡明确带班次的已打卡时间（最准确，不受横幅时效限制）
             val cardTexts = buildList {
                 lines.forEach { if (it.isNotBlank()) add(it) }
                 if (blob.isNotBlank()) add(blob)
@@ -338,16 +359,12 @@ class PunchEngine(private val context: Context) {
                 if (blob.isNotBlank()) add(blob)
             }
             for (raw in bannerCandidates) {
-                if (!matchesShiftFilter(raw, kind)) continue
-                val norm = DingTalkUi.normalizeSeparators(raw)
-                BANNER_TIME_BEFORE_REGEX.find(norm)?.let { m ->
-                    val rawTime = formatMatchedTime(m.groupValues[1], m.groupValues[2], m.groupValues[3])
-                    return resolveTimeOnDay(rawTime, referenceMillis)
-                }
-                BANNER_TIME_AFTER_REGEX.find(norm)?.let { m ->
-                    val rawTime = formatMatchedTime(m.groupValues[1], m.groupValues[2], m.groupValues[3])
-                    return resolveTimeOnDay(rawTime, referenceMillis)
-                }
+                extractBannerTimeFromLine(
+                    raw = raw,
+                    kind = kind,
+                    referenceMillis = referenceMillis,
+                    requireFresh = requireFreshBanner,
+                )?.let { return it }
             }
 
             // 3) 统计/详情卡片摘要（如 "上班 09:29 极速打卡"）
@@ -362,6 +379,35 @@ class PunchEngine(private val context: Context) {
                 }
             }
 
+            return null
+        }
+
+        private fun extractBannerTimeFromLine(
+            raw: String,
+            kind: PunchKind,
+            referenceMillis: Long,
+            requireFresh: Boolean,
+        ): ExtractedPunchTime? {
+            if (raw.isBlank() || isDingTalkMainScreen(raw)) return null
+            if (!matchesShiftFilter(raw, kind)) return null
+            val norm = DingTalkUi.normalizeSeparators(raw)
+
+            for (m in BANNER_TIME_BEFORE_REGEX.findAll(norm)) {
+                if (!matchesShiftFilter(m.value, kind)) continue
+                val rawTime = formatMatchedTime(m.groupValues[1], m.groupValues[2], m.groupValues[3])
+                val resolved = resolveTimeOnDay(rawTime, referenceMillis) ?: continue
+                if (!requireFresh || (referenceMillis - resolved.millis) in -2 * 60_000L..10 * 60_000L) {
+                    return resolved
+                }
+            }
+            for (m in BANNER_TIME_AFTER_REGEX.findAll(norm)) {
+                if (!matchesShiftFilter(m.value, kind)) continue
+                val rawTime = formatMatchedTime(m.groupValues[1], m.groupValues[2], m.groupValues[3])
+                val resolved = resolveTimeOnDay(rawTime, referenceMillis) ?: continue
+                if (!requireFresh || (referenceMillis - resolved.millis) in -2 * 60_000L..10 * 60_000L) {
+                    return resolved
+                }
+            }
             return null
         }
 
@@ -381,7 +427,9 @@ class PunchEngine(private val context: Context) {
                     val gap = blob.substring(prevOther + otherKey.length, idx)
                     if (findOrderedStatusHits(gap).isEmpty()) {
                         val tailEnd = minOf(blob.length, idx + key.length + 120)
-                        val hits = findOrderedStatusHits(blob.substring(idx + key.length, tailEnd))
+                        val hits = dedupeAdjacentTimedDoneHits(
+                            findOrderedStatusHits(blob.substring(idx + key.length, tailEnd)),
+                        )
                         if (hits.size >= 2) {
                             if (hits[1].done && hits[1].timeText != null) return hits[1].timeText
                             from = idx + key.length
@@ -405,7 +453,9 @@ class PunchEngine(private val context: Context) {
                     findOrderedStatusHits(slice).isEmpty()
                 ) {
                     val tailEnd = minOf(blob.length, otherIdx + otherKey.length + 120)
-                    val hits = findOrderedStatusHits(blob.substring(otherIdx + otherKey.length, tailEnd))
+                    val hits = dedupeAdjacentTimedDoneHits(
+                        findOrderedStatusHits(blob.substring(otherIdx + otherKey.length, tailEnd)),
+                    )
                     if (hits.size >= 2 || (hits.size == 1 && kind == PunchKind.CLOCK_IN)) {
                         if (hits[0].done && hits[0].timeText != null) return hits[0].timeText
                         from = otherIdx + otherKey.length
@@ -482,6 +532,29 @@ class PunchEngine(private val context: Context) {
             return hits
         }
 
+        /**
+         * 对两栏状态卡中相邻且带完全相同时间的已打卡命中去重（如 UCWebView 父子节点重复采集出的
+         * 「09:30已打卡 09:30已打卡」），避免把第 1 栏重复项误认成第 2 栏已完成；
+         * 不合并未打卡（如「未打卡 未打卡」）或时间不同的两栏（如「09:30已打卡 18:30已打卡」）。
+         */
+        private fun dedupeAdjacentTimedDoneHits(hits: List<StatusTokenHit>): List<StatusTokenHit> {
+            if (hits.size <= 1) return hits
+            val out = ArrayList<StatusTokenHit>(hits.size)
+            for (hit in hits) {
+                val prev = out.lastOrNull()
+                if (prev != null &&
+                    prev.done &&
+                    hit.done &&
+                    prev.timeText != null &&
+                    prev.timeText == hit.timeText
+                ) {
+                    continue
+                }
+                out.add(hit)
+            }
+            return out
+        }
+
         private fun matchesShiftFilter(text: String, kind: PunchKind): Boolean {
             if (kind == PunchKind.MANUAL) return true
             val hasIn = text.contains("上班")
@@ -539,8 +612,10 @@ class PunchEngine(private val context: Context) {
             alreadyDoneBefore: Boolean,
             doneNow: Boolean,
             kind: PunchKind = PunchKind.MANUAL,
+            nowMillis: Long = 0L,
+            targetAt: Long = 0L,
         ): VerifyStepDecision {
-            judgeResult(combinedBlob, alreadyDoneBefore, doneNow, kind)?.let { evidence ->
+            judgeResult(combinedBlob, alreadyDoneBefore, doneNow, kind, nowMillis, targetAt)?.let { evidence ->
                 return VerifyStepDecision.Success(evidence)
             }
             if (DingTalkUi.containsSessionExpiredDialog(liveText) != null) {
@@ -552,59 +627,115 @@ class PunchEngine(private val context: Context) {
             return VerifyStepDecision.Pending
         }
 
+        /**
+         * 从多行界面/事件缓存中按班次与时效校验查找有效的成功信号（纯函数，可直接单测）。
+         *
+         * 关键守卫：
+         * 1. 逆序逐行检查（最新通知/弹窗优先），跳过主界面文本；
+         * 2. 匹配不带班次词的通用信号前剔除对侧班次成功短语，防止从「上班打卡·成功」中误截出「打卡·成功」；
+         * 3. 当 [nowMillis] > 0 且该行带时间戳时，要求时间落在近期时效窗口（[-2min, +5min]），
+         *    下班卡还须不早于 [targetAt]（分钟级时间保留 59.999s 宽容），杜绝上午 09:30 旧通知误判为下午下班成功；
+         * 4. 仅消息预览文本（工作通知 / 考勤打卡：）若无有效近期时间戳则拒绝。
+         */
+        internal fun findValidSuccessSignal(
+            blob: String,
+            kind: PunchKind,
+            nowMillis: Long = 0L,
+            targetAt: Long = 0L,
+        ): String? {
+            if (blob.isEmpty()) return null
+            val lines = blob.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+                .asReversed()
+
+            for (line in lines) {
+                if (isDingTalkMainScreen(line)) continue
+                val normLine = DingTalkUi.normalizeSeparators(line)
+                val compactLine = normLine.replace(Regex("\\s+"), "")
+
+                val oppositePhrases = when (kind) {
+                    PunchKind.CLOCK_OUT -> CLOCK_IN_SUCCESS_PHRASES
+                    PunchKind.CLOCK_IN -> CLOCK_OUT_SUCCESS_PHRASES
+                    PunchKind.MANUAL -> emptyList()
+                }
+                var genericNormLine = normLine
+                var genericCompactLine = compactLine
+                for (phrase in oppositePhrases) {
+                    val normPhrase = DingTalkUi.normalizeSeparators(phrase)
+                    genericNormLine = genericNormLine.replace(normPhrase, " ")
+                    genericCompactLine = genericCompactLine.replace(normPhrase, " ")
+                }
+
+                var matchedSignal: String? = null
+                for (signal in DingTalkUi.SUCCESS_SIGNALS) {
+                    if (!successMatchesKind(signal, line, kind)) continue
+                    val normSig = DingTalkUi.normalizeSeparators(signal)
+                    val isExplicitShift = normSig.contains("上班") || normSig.contains("下班")
+                    val hit = if (isExplicitShift) {
+                        normLine.contains(normSig) || compactLine.contains(normSig)
+                    } else {
+                        val oppositeOnlyLine = when (kind) {
+                            PunchKind.CLOCK_OUT -> line.contains("上班") && !line.contains("下班")
+                            PunchKind.CLOCK_IN -> line.contains("下班") && !line.contains("上班")
+                            PunchKind.MANUAL -> false
+                        }
+                        !oppositeOnlyLine &&
+                            (genericNormLine.contains(normSig) || genericCompactLine.contains(normSig))
+                    }
+                    if (hit) {
+                        matchedSignal = signal
+                        break
+                    }
+                }
+                if (matchedSignal == null) continue
+
+                if (nowMillis > 0L) {
+                    val extracted = extractBannerTimeFromLine(
+                        raw = line,
+                        kind = kind,
+                        referenceMillis = nowMillis,
+                        requireFresh = false,
+                    )
+                    if (extracted != null) {
+                        val age = nowMillis - extracted.millis
+                        if (age !in -2 * 60_000L..5 * 60_000L) continue
+                        if (kind == PunchKind.CLOCK_OUT && targetAt > 0L) {
+                            val latestPossible = if (extracted.displayText.length == 5) {
+                                extracted.millis + 59_999L
+                            } else {
+                                extracted.millis + 5_000L
+                            }
+                            if (latestPossible < targetAt) continue
+                        }
+                    } else if (isMessagePreviewOnly(line)) {
+                        continue
+                    }
+                }
+                return matchedSignal
+            }
+            return null
+        }
+
         /** 按文本先后顺序抽取状态词序列：true=已打卡，false=未打卡 */
         private fun findOrderedStatusTokens(text: String): List<Boolean> =
             findOrderedStatusHits(text).map { it.done }
 
-        /**
-         * 打卡结果的纯判定函数。
-         *
-         * ## 为什么抽成纯函数
-         *
-         * 这段逻辑原本内嵌在 [verifyResult] 的轮询循环里，
-         * 意味着它**只有在真机上真的打一次卡才能验证**。
-         * 而真打卡会在用户的考勤系统里留下记录 —— 代价太高，不能反复试。
-         *
-         * 抽出来之后，所有分支都能用单元测试覆盖，
-         * 包括那些真机上很难复现的边界（极速打卡、外勤、网络失败、页面残留）。
-         *
-         * @param blob 当前界面上读到的全部文本
-         * @param alreadyDoneBefore 点击前目标时段是否已完成
-         * @param doneNow 当前目标时段是否已完成
-         * @return 判定为成功时返回"证据"字符串；判定不出成功返回 null
-         */
         fun judgeResult(
             blob: String,
             alreadyDoneBefore: Boolean,
             doneNow: Boolean,
-            /**
-             * 本次要打的是哪一班。
-             *
-             * ## 为什么必须传进来（真机踩到的"下班卡被识别成上班卡"）
-             *
-             * 成功文案是**带班次**的：`18:30 下班打卡·成功` / `09:19 上班打卡·成功`。
-             * 旧实现只问 containsSuccess()，谁的成功文案都算数 —— 于是：
-             *   · 页面上残留一条上班卡的成功卡片时，打下班卡会读到它并判成功；
-             *   · 反之亦然。结果就是用户看到"下班卡识别成上班卡"。
-             *
-             * 现在要求：命中的成功文案必须**明确属于**目标班次。
-             * 不带班次的通用文案（如"打卡·成功"）仍然接受，
-             * 因为它们本身就出现在本次操作之后。
-             */
             kind: PunchKind = PunchKind.MANUAL,
+            nowMillis: Long = 0L,
+            targetAt: Long = 0L,
         ): String? {
             // ---- 1. 失败信号优先 ----
-            //
-            // 必须先查失败。边缘情况：页面同时出现"打卡成功"和"不在打卡范围"
-            // （部分成功的脏数据）时，宁可判失败让用户知情，
-            // 也不能报成功让用户以为打上了。
             DingTalkUi.containsFailure(blob)?.let { return null }
 
-            // ---- 2. 明确的成功信号（必须与目标班次一致）----
-            // 钉钉弹出的结果卡片文案，这是最可靠的依据。
-            DingTalkUi.containsSuccess(blob)?.let { signal ->
-                if (successMatchesKind(signal, blob, kind)) return signal
-                // 命中的成功文案属于**另一班**：不能算本次成功，继续往下走。
+            // ---- 2. 明确的成功信号（必须与目标班次一致，且满足时效/防主界面消息预览守卫）----
+            findValidSuccessSignal(blob, kind, nowMillis, targetAt)?.let { signal ->
+                return signal
             }
 
             // ---- 2.5 「已经打过卡了」弹窗确认（例如重复打卡/极速打卡后弹窗遮住状态卡）----
@@ -710,6 +841,15 @@ class PunchEngine(private val context: Context) {
             val normalized = DingTalkUi.normalizeSeparators(text)
             val cleaned = NOTIFICATION_PUNCH_PHRASE_REGEX.replace(normalized, " ")
             return cleaned.contains("上班打卡") || cleaned.contains("下班打卡")
+        }
+
+        /** 判断文本是否仅像消息列表/工作通知里的考勤推送预览（不含考勤页强结构） */
+        internal fun isMessagePreviewOnly(text: String): Boolean {
+            if (text.isEmpty()) return false
+            val looksLikeNotice = text.contains("工作通知") ||
+                text.contains("考勤打卡:") ||
+                text.contains("考勤打卡：")
+            return looksLikeNotice && !hasStrongAttendanceStructure(text)
         }
 
         /** 判断 Activity 类名是否明确属于钉钉主界面或工作通知列表（绝非考勤页） */
@@ -1279,6 +1419,9 @@ class PunchEngine(private val context: Context) {
                 tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
                 return fail(PunchStage.NAVIGATE, "无法进入考勤打卡页")
             }
+            // 进入考勤页前若刚收到真实极速打卡通知先秒结；随后清理导航期间主界面/消息页产生的历史事件缓存
+            tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
+            PunchAccessibilityService.get()?.resetEventHistoryOnly()
 
             // ---- 5.4 预热：停在考勤页等目标时刻（同步监听极速打卡与状态变化，已打完即秒结） ----
             if (holdUntilTarget && targetAt > 0L) {
@@ -1393,20 +1536,22 @@ class PunchEngine(private val context: Context) {
                 )
             }
 
-            // ---- 6. 点击打卡（保留进入考勤页期间触发的极速打卡横幅，不再在点击前清空） ----
+            // ---- 6. 点击打卡（保留进入考勤页后触发的极速打卡横幅，导航前历史已清理） ----
             var effectiveAlreadyDoneBefore = alreadyDoneBefore
-            var clicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore)
+            var clicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore, targetAt)
 
             if (!clicked) {
                 // 若点击失败时已不在考勤页（如预热/切换期间退回钉钉主界面），补走一次重新导航并重试点击
                 tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
                 val currentSnap = PunchAccessibilityService.get()?.captureSnapshot()
-                val immediateEvidence = checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, currentSnap)
+                val immediateEvidence = checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, currentSnap, targetAt)
                 if (immediateEvidence == null) {
                     val currentText = currentSnap?.fullText ?: readCurrentPageText()
                     if (!looksLikeAttendancePage(currentText)) {
                         log("点击打卡按钮失败且当前不在考勤页，尝试重新导航进入考勤页并补点一次")
                         if (navigateToAttendance(pref)) {
+                            tryFinishFromLiveFastPunch(kind, targetAt)?.let { return it }
+                            PunchAccessibilityService.get()?.resetEventHistoryOnly()
                             tryFinishAlreadyDoneOrFastPunch(kind, targetAt)?.let { return it }
                             val renavGuard = checkSafetyGate(
                                 kind = kind,
@@ -1441,7 +1586,7 @@ class PunchEngine(private val context: Context) {
                                 )
                             }
                             effectiveAlreadyDoneBefore = reDone
-                            clicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore)
+                            clicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore, targetAt)
                         }
                     }
                 }
@@ -1458,7 +1603,7 @@ class PunchEngine(private val context: Context) {
                     val seenVersion = currentSvc?.currentEventVersion() ?: 0L
                     val snap = currentSvc?.captureSnapshot()
                     fastSnap = snap
-                    fastEvidence = checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, snap)
+                    fastEvidence = checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, snap, targetAt)
                     if (fastEvidence != null) break
                     val remain = deadline - System.currentTimeMillis()
                     if (remain <= 0L) break
@@ -1484,7 +1629,7 @@ class PunchEngine(private val context: Context) {
             }
 
             // ---- 7. 确认结果（事件驱动，唯一成功依据；命中停留超时弹窗时立即闭环恢复并重打） ----
-            var verified = verifyResult(kind, effectiveAlreadyDoneBefore)
+            var verified = verifyResult(kind, effectiveAlreadyDoneBefore, targetAt)
             var recoveryAttempts = 0
             while (recoveryAttempts < 2 && (verified is VerifyOutcome.SessionExpired ||
                     (verified == null && DingTalkUi.containsSessionExpiredDialog(readCurrentPageText()) != null))
@@ -1514,12 +1659,12 @@ class PunchEngine(private val context: Context) {
                         pref = pref,
                     )
                     if (retryGuard != null) return retryGuard
-                    val reClicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore)
+                    val reClicked = clickPunchButton(kind, pref, effectiveAlreadyDoneBefore, targetAt)
                     verified = if (reClicked) {
-                        verifyResult(kind, effectiveAlreadyDoneBefore)
+                        verifyResult(kind, effectiveAlreadyDoneBefore, targetAt)
                     } else {
                         val s = PunchAccessibilityService.get()?.captureSnapshot()
-                        checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, s)?.let { VerifyOutcome.Success(it, s) }
+                        checkQuickPunchOrDone(kind, effectiveAlreadyDoneBefore, s, targetAt)?.let { VerifyOutcome.Success(it, s) }
                     }
                 }
             }
@@ -1624,6 +1769,7 @@ class PunchEngine(private val context: Context) {
             lines = snapshot.lines + snapshot.recentLines + snapshot.signalLines,
             kind = kind,
             referenceMillis = nowMillis,
+            requireFreshBanner = true,
         )
     }
 
@@ -1668,7 +1814,11 @@ class PunchEngine(private val context: Context) {
 
         val service = PunchAccessibilityService.get()
         val snap = snapshot ?: service?.captureSnapshot()
-        val done = if (snap != null) isTargetDone(snap, kind) else false
+        val done = if (snap != null && looksLikeAttendancePage(snap.fullText)) {
+            isTargetDone(snap, kind)
+        } else {
+            false
+        }
         if (!done) return null
 
         ControlHudOverlay.hide()
@@ -1756,6 +1906,7 @@ class PunchEngine(private val context: Context) {
             lines = emptyList(),
             kind = kind,
             referenceMillis = System.currentTimeMillis(),
+            requireFreshBanner = true,
         )
     }
 
@@ -2739,6 +2890,7 @@ class PunchEngine(private val context: Context) {
         kind: PunchKind,
         pref: ChannelPreference,
         alreadyDoneBefore: Boolean,
+        targetAt: Long = 0L,
     ): Boolean {
         val raw = when (kind) {
             PunchKind.CLOCK_OUT -> DingTalkUi.BTN_CLOCK_OUT
@@ -2762,7 +2914,7 @@ class PunchEngine(private val context: Context) {
                     preSnap = currentService?.captureSnapshot()
                 }
             }
-            if (checkQuickPunchOrDone(kind, alreadyDoneBefore, preSnap) != null) {
+            if (checkQuickPunchOrDone(kind, alreadyDoneBefore, preSnap, targetAt) != null) {
                 log("点击前检测到页面已出现成功或完成状态，停止找按钮")
                 return false
             }
@@ -2785,7 +2937,7 @@ class PunchEngine(private val context: Context) {
                 )
                 // 没点到按钮时立即复检是否因极速打卡刚完成并覆盖了按钮
                 val postSnap = currentService.captureSnapshot()
-                if (checkQuickPunchOrDone(kind, alreadyDoneBefore, postSnap) != null) {
+                if (checkQuickPunchOrDone(kind, alreadyDoneBefore, postSnap, targetAt) != null) {
                     log("无障碍未找到按钮，但检测到极速打卡已完成")
                     return false
                 }
@@ -2840,15 +2992,17 @@ class PunchEngine(private val context: Context) {
         kind: PunchKind,
         alreadyDoneBefore: Boolean,
         snapshot: PunchAccessibilityService.ScreenSnapshot? = null,
+        targetAt: Long = 0L,
     ): String? {
+        val now = System.currentTimeMillis()
         val snap = snapshot ?: PunchAccessibilityService.get()?.captureSnapshot()
         if (snap != null) {
             val doneNow = isTargetDone(snap, kind)
-            return judgeResult(snap.combinedBlob(), alreadyDoneBefore, doneNow, kind)
+            return judgeResult(snap.combinedBlob(), alreadyDoneBefore, doneNow, kind, now, targetAt)
         }
         val blob = readCurrentPageText()
         val doneNow = targetAlreadyDone(blob, kind)
-        return judgeResult(blob, alreadyDoneBefore, doneNow, kind)
+        return judgeResult(blob, alreadyDoneBefore, doneNow, kind, now, targetAt)
     }
 
     // ==================== 安全闸门 ====================
@@ -3238,7 +3392,11 @@ class PunchEngine(private val context: Context) {
      *
      * @return 命中的成功信号原文；判定不出成功时返回 null
      */
-    private suspend fun verifyResult(kind: PunchKind, alreadyDoneBefore: Boolean): VerifyOutcome? {
+    private suspend fun verifyResult(
+        kind: PunchKind,
+        alreadyDoneBefore: Boolean,
+        targetAt: Long = 0L,
+    ): VerifyOutcome? {
         val service = PunchAccessibilityService.get()
         val t0 = System.currentTimeMillis()
         val deadline = t0 + VERIFY_TIMEOUT_MS
@@ -3274,7 +3432,8 @@ class PunchEngine(private val context: Context) {
             }
             lastBlobLen = blob.length
 
-            when (val decision = evaluateVerifyStep(liveText, blob, alreadyDoneBefore, doneNow, kind)) {
+            val checkNow = System.currentTimeMillis()
+            when (val decision = evaluateVerifyStep(liveText, blob, alreadyDoneBefore, doneNow, kind, checkNow, targetAt)) {
                 is VerifyStepDecision.Success -> {
                     val elapsed = System.currentTimeMillis() - t0
                     if (decision.evidence.contains("未打卡变为已打卡")) {

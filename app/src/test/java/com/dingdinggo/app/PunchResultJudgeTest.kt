@@ -348,4 +348,126 @@ class PunchResultJudgeTest {
         )
         org.junit.Assert.assertFalse(PunchEngine.isNonAttendanceActivity(null))
     }
+
+    private fun testTimeMillis(hour: Int, minute: Int, second: Int = 0): Long =
+        java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.DECEMBER, 12, hour, minute, second)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+    @Test
+    fun staleMorningFastPunchNoticeNeverTriggersAfternoonClockOutSuccess() {
+        val afternoonNow = testTimeMillis(18, 30, 5)
+        val clockOutTarget = testTimeMillis(18, 30, 0)
+        val liveAttendance = "上班09:30 09:30已打卡 下班18:30 未打卡 下班打卡 18:30:05"
+        val combinedWithMorningNotice =
+            "工作通知:广州丰程商贸有限公司 [14条]考勤打卡：09:30 极速打卡·成功\n$liveAttendance"
+
+        assertNull(
+            "下午 18:30 下班卡绝不能被上午 09:30 极速打卡通知误判为成功",
+            PunchEngine.judgeResult(
+                blob = combinedWithMorningNotice,
+                alreadyDoneBefore = false,
+                doneNow = false,
+                kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+                nowMillis = afternoonNow,
+                targetAt = clockOutTarget,
+            ),
+        )
+        assertEquals(
+            PunchEngine.VerifyStepDecision.Pending,
+            PunchEngine.evaluateVerifyStep(
+                liveText = liveAttendance,
+                combinedBlob = combinedWithMorningNotice,
+                alreadyDoneBefore = false,
+                doneNow = false,
+                kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+                nowMillis = afternoonNow,
+                targetAt = clockOutTarget,
+            ),
+        )
+
+        // 真实下午 18:30 的极速打卡通知在 18:30:05 仍必须立即识别成功
+        val freshAfternoonNotice =
+            "工作通知:广州丰程商贸有限公司 [15条]考勤打卡：18:30 极速打卡·成功\n$liveAttendance"
+        assertEquals(
+            "极速打卡·成功",
+            PunchEngine.judgeResult(
+                blob = freshAfternoonNotice,
+                alreadyDoneBefore = false,
+                doneNow = false,
+                kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+                nowMillis = afternoonNow,
+                targetAt = clockOutTarget,
+            ),
+        )
+    }
+
+    @Test
+    fun morningClockInSuccessDoesNotShadowOrSpoofAfternoonClockOut() {
+        val afternoonNow = testTimeMillis(18, 30, 8)
+        val clockOutTarget = testTimeMillis(18, 30, 0)
+
+        // 仅有上午「上班打卡·成功」时，下班卡绝不能被其中子串「打卡·成功」误判成功
+        assertNull(
+            "通用子串「打卡·成功」绝不可误命中「上班打卡·成功」",
+            PunchEngine.judgeResult(
+                blob = "09:30 上班打卡·成功\n上班09:30 09:30已打卡 下班18:30 未打卡",
+                alreadyDoneBefore = false,
+                doneNow = false,
+                kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+                nowMillis = afternoonNow,
+                targetAt = clockOutTarget,
+            ),
+        )
+
+        // 上午与下午成功文案并存时，下班卡必须命中「下班打卡·成功」，不被列表靠前的「上班打卡·成功」遮蔽
+        assertEquals(
+            "下班打卡·成功",
+            PunchEngine.judgeResult(
+                blob = "09:30 上班打卡·成功\n18:30 下班打卡·成功",
+                alreadyDoneBefore = false,
+                doneNow = false,
+                kind = com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT,
+                nowMillis = afternoonNow,
+                targetAt = clockOutTarget,
+            ),
+        )
+    }
+
+    @Test
+    fun accessibilityEventCacheFilterBlocksMainScreenAndNoticePreviews() {
+        org.junit.Assert.assertFalse(
+            "主界面非通知事件不得写入历史缓存",
+            com.dingdinggo.app.exec.AccessibilityWindowFilter.shouldCacheAccessibilityEvent(
+                isNotificationEvent = false,
+                activityClassName = "com.alibaba.android.rimet.biz.LaunchHomeActivity",
+                snapshot = "消息 协作 工作台 通讯录 考勤打卡：09:30 极速打卡·成功",
+            ),
+        )
+        org.junit.Assert.assertFalse(
+            "消息列表工作通知预览（非通知事件）不得写入历史缓存",
+            com.dingdinggo.app.exec.AccessibilityWindowFilter.shouldCacheAccessibilityEvent(
+                isNotificationEvent = false,
+                activityClassName = "com.alibaba.android.rimet.biz.LaunchHomeActivity",
+                snapshot = "工作通知:广州丰程商贸有限公司 [14条]考勤打卡：09:30 极速打卡·成功",
+            ),
+        )
+        org.junit.Assert.assertTrue(
+            "真实系统通知事件必须放行（由上层时效窗口校验）",
+            com.dingdinggo.app.exec.AccessibilityWindowFilter.shouldCacheAccessibilityEvent(
+                isNotificationEvent = true,
+                activityClassName = "com.alibaba.android.rimet.biz.LaunchHomeActivity",
+                snapshot = "工作通知:广州丰程商贸有限公司 [15条]考勤打卡：18:30 极速打卡·成功",
+            ),
+        )
+        org.junit.Assert.assertTrue(
+            "考勤页内弹窗/横幅事件应正常写入缓存",
+            com.dingdinggo.app.exec.AccessibilityWindowFilter.shouldCacheAccessibilityEvent(
+                isNotificationEvent = false,
+                activityClassName = "com.alibaba.lightapp.runtime.ariver.TheOneActivityMainTask",
+                snapshot = "18:30 下班打卡·成功",
+            ),
+        )
+    }
 }
