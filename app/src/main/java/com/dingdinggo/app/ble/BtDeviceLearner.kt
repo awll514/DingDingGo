@@ -129,10 +129,11 @@ object BtDeviceLearner {
             val name = runCatching { result.scanRecord?.deviceName }
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() }
-                ?: "钉钉考勤机"
+                ?: BtScanner.PLACEHOLDER_DEVICE_NAME
 
-            BtTriggerStore.saveDevice(mac, name)
-            Log.i(TAG, "学习成功 mac=" + mac + " name=" + name)
+            val fingerprint = BtScanner.extractAdvFingerprint(result)
+            BtTriggerStore.saveDevice(mac, name, fingerprint)
+            Log.i(TAG, "学习成功 mac=" + mac + " name=" + name + " hasFp=" + fingerprint.isNotBlank())
             return Result(true, "已学习「" + name + "」")
         } finally {
             // 【铁律】无论走哪条路径，都必须用同一个 callback 停扫

@@ -301,6 +301,16 @@ class PunchForegroundService : Service() {
 
         if (action == ACTION_CANCEL) {
             Log.i(TAG, "收到取消指令")
+            if (isArrivalSource(punchSource) && pendingKind != PunchKind.MANUAL) {
+                runCatching {
+                    com.dingdinggo.app.core.BtTriggerStore.init(applicationContext)
+                    com.dingdinggo.app.core.BtTriggerStore.markArrivalCircuitOpen(
+                        pendingKind,
+                        System.currentTimeMillis(),
+                    )
+                    com.dingdinggo.app.ble.BtScanner.renewAndReschedule(applicationContext)
+                }
+            }
             // 推进代次并取消运行中协程，防止 Dispatchers.IO 协程继续点钉钉或覆盖状态
             jobGeneration++
             job?.cancel()
@@ -381,7 +391,9 @@ class PunchForegroundService : Service() {
             // 而蓝牙来源真正该判的是"配置的计划时刻 + 早到窗口"。
             // 所以这里用 btGateTargetAt（配置时刻）做基准，并且把窗口
             // 放宽成早到窗口 —— 与 BtPunchRule 完全同口径。
-            val stillInWindow = if (com.dingdinggo.app.core.LateConfirmRule.isLateAllowedForKind(pendingKind, allowLateConfirmed)) {
+            val stillInWindow = if ((punchSource == SOURCE_MANUAL && pendingKind == PunchKind.CLOCK_IN) ||
+                com.dingdinggo.app.core.LateConfirmRule.isLateAllowedForKind(pendingKind, allowLateConfirmed)
+            ) {
                 true
             } else if (btGateTargetAt > 0L) {
                 // 到岗来源（蓝牙/Wi-Fi）：按班次分别判定，直接复用 BtPunchRule 的唯一实现。
@@ -458,6 +470,21 @@ class PunchForegroundService : Service() {
             running = false
             stopSelf()
             return START_NOT_STICKY
+        }
+
+        // 自动来源遇到跳过日时静默退出（不跳回 App，不灭屏）
+        if (source != SOURCE_MANUAL && source != SOURCE_LATE_CONFIRMED) {
+            AppConfig.reload()
+            val targetDay = PunchSchedule.dateKey(targetAt)
+            val nowDay = PunchSchedule.dateKey(System.currentTimeMillis())
+            if (AppConfig.isSkipped(targetDay) || AppConfig.isSkipped(nowDay)) {
+                Log.i(TAG, "自动来源命中跳过日 (targetDay=$targetDay, nowDay=$nowDay)，静默退出 source=$source")
+                releaseWakeLock()
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                running = false
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
 
         // 暂停已超时但服务还吊着（用户没点继续也没点取消）：
@@ -625,6 +652,7 @@ class PunchForegroundService : Service() {
             earlyWindowMs = earlyWindowMs,
             allowAnyEarlyClockIn = allowAnyEarlyClockIn,
             allowLate = effectiveAllowLate,
+            bypassSkip = isManual || allowLateConfirmed,
         )
 
         val finishedAt = System.currentTimeMillis()
@@ -725,6 +753,31 @@ class PunchForegroundService : Service() {
             AppDatabase.get(applicationContext).punchLogDao().insert(logEntity)
         }.onFailure { Log.e(TAG, "写日志失败: " + it.javaClass.simpleName) }
 
+        if (isArrivalSource(punchSource)) {
+            runCatching {
+                com.dingdinggo.app.core.BtTriggerStore.init(applicationContext)
+                when {
+                    result.success -> {
+                        com.dingdinggo.app.core.BtTriggerStore.clearArrivalGuard(kind)
+                    }
+                    result.abandonedByGate && !result.rejectedTooEarly -> {
+                        com.dingdinggo.app.core.BtTriggerStore.markArrivalCircuitOpen(kind, finishedAt)
+                        com.dingdinggo.app.ble.BtScanner.renewAndReschedule(applicationContext)
+                    }
+                    !result.success && !result.rejectedTooEarly -> {
+                        val guard = com.dingdinggo.app.core.BtTriggerStore.recordArrivalFailure(kind, finishedAt)
+                        log(
+                            "到岗触发失败计数 kind=" + kind.name +
+                                " failCount=" + guard.failCount +
+                                " circuitOpen=" + guard.circuitOpen,
+                        )
+                        if (guard.circuitOpen) {
+                            com.dingdinggo.app.ble.BtScanner.renewAndReschedule(applicationContext)
+                        }
+                    }
+                }
+            }
+        }
         if (punchSource == SOURCE_BLUETOOTH && result.success) {
             runCatching {
                 com.dingdinggo.app.core.BtTriggerStore.markSynced(kind)

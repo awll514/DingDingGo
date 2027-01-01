@@ -42,7 +42,8 @@ $tests = @(
     "TargetDoneTest", "PunchResultJudgeTest", "UiHierarchyTest", "BtPunchRuleTest",
     "SchedulerSelfHealTest", "RetryTargetTest", "ScanWindowTest", "ScanRenewalWindowTransitionTest", "GuardGapTest",
     "ActualPunchTimeTest", "DingMascotMoodTest", "ControlHudCopyTest", "AccessibilityLabelMatchTest",
-    "LateConfirmRuleTest", "WifiTriggerRuleTest"
+    "LateConfirmRuleTest", "WifiTriggerRuleTest",
+    "BtDeviceMatchTest", "ArrivalBackoffRuleTest", "ManualAndSkipRuleTest"
 )
 
 Write-Host ("[2/2] Running {0} test classes..." -f $tests.Count) -ForegroundColor Cyan

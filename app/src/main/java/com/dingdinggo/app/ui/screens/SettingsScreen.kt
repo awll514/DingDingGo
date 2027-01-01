@@ -894,7 +894,7 @@ private fun BtSettingsGroup(
                     }
                     append("，当前不在范围内")
                 }
-                else -> "已开启，未绑定单台设备（按广播特征 UUID 0xFE3C 匹配）"
+                else -> "请先在公司考勤机旁点击学习考勤机（未学习时不自动触发，避免误识别其他蓝牙设备）"
             },
             trailing = {
                 GlassSwitch(
@@ -951,7 +951,7 @@ private fun BtSettingsGroup(
                     LearnState.Idle -> if (bt.deviceName.isNotBlank()) {
                         "名称：${bt.deviceName} · MAC：${bt.deviceMac} · 特征：UUID 0xFE3C（点此重新学习）"
                     } else {
-                        "走到考勤机旁点一下，可记录该机器的 MAC 与名称特征，辅助区分同楼 0xFE3C 设备"
+                        "请先在公司考勤机旁点击学习考勤机（未学习时不自动触发，避免误识别其他蓝牙设备）"
                     }
                 },
                 value = if (bt.deviceName.isNotBlank() && learnState is LearnState.Idle) {
@@ -972,7 +972,7 @@ private fun BtSettingsGroup(
                 SettingsDivider()
                 SettingsRow(
                     title = "忘记这台考勤机",
-                    subtitle = "清除已保存的 MAC 与名称，退回按通用特征（UUID 0xFE3C）匹配",
+                    subtitle = "清除已保存的考勤机特征；清除后将暂停自动触发，避免误识别其他蓝牙设备",
                     danger = true,
                     onClick = {
                         learnState = LearnState.Idle

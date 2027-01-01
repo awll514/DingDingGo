@@ -178,6 +178,63 @@ object PunchSchedule {
         return cal.get(Calendar.DAY_OF_WEEK) in settings.activeDays
     }
 
+    /**
+     * 计算首页底部「跳过」按钮应当作用的目标日期键（yyyyMMdd）。
+     *
+     * 只要今天仍是生效日且上下班并未全部完成，即使已过 18:32 定时闹钟点，
+     * 今天的下班蓝牙/Wi-Fi 到岗窗口仍处于活跃态，此时用户点「跳过」应跳过**今天**；
+     * 否则顺延指向 [nextSlot] 所在日期。
+     */
+    fun resolveSkipTargetDateKey(
+        nowMillis: Long,
+        settings: ScheduleSettings,
+        todayClockInDone: Boolean,
+        todayClockOutDone: Boolean,
+        nextSlot: NextPunchSlot?,
+    ): Int {
+        if (isActiveDay(nowMillis, settings) && !(todayClockInDone && todayClockOutDone)) {
+            return dateKey(nowMillis)
+        }
+        return nextSlot?.targetAtMillis?.let { dateKey(it) } ?: 0
+    }
+
+    /**
+     * 根据当前时刻与今日完成状态推断手动打卡的目标班次（纯函数，可直接单测）。
+     *
+     * 常规白班且两班均未打时：下班时间之前一律推断为上班卡（避免 14:01~18:29 被误判为下班卡
+     * 而触发早退红线阻断），下班时间及之后推断为下班卡。
+     */
+    fun inferManualKind(
+        nowMillis: Long,
+        settings: ScheduleSettings,
+        clockInDoneToday: Boolean,
+        clockOutDoneToday: Boolean,
+    ): PunchKind {
+        val dayStart = startOfDay(nowMillis)
+        val inAt = dayStart + settings.clockInMinute * 60_000L
+        val outAt = dayStart + settings.clockOutMinute * 60_000L
+
+        if (clockInDoneToday && clockOutDoneToday) {
+            return if (kotlin.math.abs(nowMillis - outAt) <= kotlin.math.abs(nowMillis - inAt)) {
+                PunchKind.CLOCK_OUT
+            } else {
+                PunchKind.CLOCK_IN
+            }
+        }
+        if (clockInDoneToday && !clockOutDoneToday) return PunchKind.CLOCK_OUT
+        if (!clockInDoneToday && clockOutDoneToday) return PunchKind.CLOCK_IN
+
+        if (inAt < outAt) {
+            return if (nowMillis < outAt) PunchKind.CLOCK_IN else PunchKind.CLOCK_OUT
+        }
+
+        return if (kotlin.math.abs(nowMillis - outAt) <= kotlin.math.abs(nowMillis - inAt)) {
+            PunchKind.CLOCK_OUT
+        } else {
+            PunchKind.CLOCK_IN
+        }
+    }
+
     /** 某天的 00:00:00.000 时间戳 */
     fun startOfDay(nowMillis: Long, dayOffset: Int = 0): Long {
         val cal = Calendar.getInstance().apply {

@@ -659,13 +659,25 @@ object BtScanner {
         if (!com.dingdinggo.app.core.AppConfig.enabled.value) return@runCatching false
 
         val now = System.currentTimeMillis()
+        if (com.dingdinggo.app.core.AppConfig.isSkipped(
+                com.dingdinggo.app.core.PunchSchedule.dateKey(now),
+            )
+        ) {
+            return@runCatching false
+        }
+        if (!hasLearnedTarget()) return@runCatching false
+
         val isActiveDay = com.dingdinggo.app.core.PunchSchedule.isActiveDay(now, settings)
 
-        // 【已打卡状态】只有"整班都打完了"才值得提前停扫描。
+        // 【已打卡状态】只有"整班都打完了或当日已熔断"才提前停扫描。
         // 读 AlarmScheduler 在真实结案（成功或超窗跳过）后按班次分开记录的当天完成日，
-        // 避免 FIRE 刚触发或失败时误停扫描，也避免下班槽位覆盖上班完成态。
-        val (clockInDoneToday, clockOutDoneToday) = com.dingdinggo.app.core.AlarmScheduler
+        // 同时合并到岗触发当日熔断态，避免失败熔断后仍持续空扫。
+        val (doneIn, doneOut) = com.dingdinggo.app.core.AlarmScheduler
             .readDoneToday(context, now)
+        val clockInDoneToday = doneIn ||
+            BtTriggerStore.isSlotBlockedByArrivalGuard(com.dingdinggo.app.data.db.PunchKind.CLOCK_IN, now)
+        val clockOutDoneToday = doneOut ||
+            BtTriggerStore.isSlotBlockedByArrivalGuard(com.dingdinggo.app.data.db.PunchKind.CLOCK_OUT, now)
 
         com.dingdinggo.app.core.LateConfirmStore.init(context)
         val lateWindowMin = if (!clockInDoneToday &&
@@ -687,30 +699,84 @@ object BtScanner {
         )
     }.getOrDefault(true)
 
-    /** 校验扫描结果是否匹配目标考勤机（UUID 必选 + MAC/名称增强，兼容 RPA 地址轮换） */
+    /** 蓝牙触发的默认占位名（不作为真实设备名匹配依据） */
+    const val PLACEHOLDER_DEVICE_NAME = BtDeviceMatchRule.PLACEHOLDER_DEVICE_NAME
+
+    /** 判断设备名称是否为真实可区分名称（排除空白与默认占位名） */
+    internal fun isRealDeviceName(name: String?): Boolean =
+        BtDeviceMatchRule.isRealDeviceName(name)
+
+    /** 将广播厂商数据与服务数据格式化为稳定的十六进制指纹 */
+    internal fun formatAdvFingerprint(
+        manufacturerData: Map<Int, ByteArray>,
+        serviceData: Map<String, ByteArray>,
+    ): String = BtDeviceMatchRule.formatAdvFingerprint(manufacturerData, serviceData)
+
+    /** 严格校验扫描结果是否命中已学习的公司考勤机（委托纯规则对象 [BtDeviceMatchRule]） */
+    internal fun isTargetDeviceMatch(
+        hasAttendanceUuid: Boolean,
+        actualMac: String?,
+        actualName: String?,
+        actualFingerprint: String,
+        learnedMac: String,
+        learnedName: String,
+        learnedFingerprint: String,
+    ): Boolean = BtDeviceMatchRule.isTargetDeviceMatch(
+        hasAttendanceUuid = hasAttendanceUuid,
+        actualMac = actualMac,
+        actualName = actualName,
+        actualFingerprint = actualFingerprint,
+        learnedMac = learnedMac,
+        learnedName = learnedName,
+        learnedFingerprint = learnedFingerprint,
+    )
+
+    /** 从 ScanResult 提取广播厂商数据与服务数据指纹 */
+    internal fun extractAdvFingerprint(result: ScanResult): String {
+        val record = runCatching { result.scanRecord }.getOrNull() ?: return ""
+        val mfgMap = LinkedHashMap<Int, ByteArray>()
+        runCatching { record.manufacturerSpecificData }.getOrNull()?.let { sparse ->
+            for (i in 0 until sparse.size()) {
+                val key = sparse.keyAt(i)
+                val value = sparse.valueAt(i)
+                if (value != null && value.isNotEmpty()) {
+                    mfgMap[key] = value
+                }
+            }
+        }
+        val svcMap = LinkedHashMap<String, ByteArray>()
+        runCatching { record.serviceData }.getOrNull()?.forEach { (uuid, bytes) ->
+            if (uuid != null && bytes != null && bytes.isNotEmpty()) {
+                svcMap[uuid.toString()] = bytes
+            }
+        }
+        return formatAdvFingerprint(mfgMap, svcMap)
+    }
+
+    /** 是否已学习可用于严格识别公司考勤机的特征 */
+    fun hasLearnedTarget(): Boolean =
+        BtTriggerStore.deviceMac.value.isNotBlank() ||
+            BtTriggerStore.deviceFingerprint.value.isNotBlank() ||
+            isRealDeviceName(BtTriggerStore.deviceName.value)
+
+    /** 校验扫描结果是否匹配目标考勤机（严格特征匹配，防家里其他 0xFE3C 设备误触发） */
     internal fun matchesTargetDevice(result: ScanResult): Boolean {
         val uuids = runCatching { result.scanRecord?.serviceUuids }.getOrNull()
         val hasUuid = uuids != null && uuids.any {
             it.uuid.toString().equals(ATTENDANCE_SERVICE_UUID.uuid.toString(), true)
         }
-        val uuidUnknown = uuids == null || uuids.isEmpty()
-        if (!hasUuid && !uuidUnknown) return false
-
-        val learnedMac = BtTriggerStore.deviceMac.value
-        if (learnedMac.isNotBlank()) {
-            val actual = runCatching { result.device?.address }.getOrNull()
-            if (actual != null && actual.equals(learnedMac, ignoreCase = true)) return true
-            val learnedName = BtTriggerStore.deviceName.value
-            val actualName = runCatching { result.scanRecord?.deviceName }.getOrNull()
-            if (learnedName.isNotBlank() && actualName != null &&
-                actualName.equals(learnedName, ignoreCase = true)
-            ) {
-                return true
-            }
-            return hasUuid || uuidUnknown
-        }
-
-        return hasUuid || uuidUnknown
+        val actualMac = runCatching { result.device?.address }.getOrNull()
+        val actualName = runCatching { result.scanRecord?.deviceName }.getOrNull()
+        val actualFingerprint = extractAdvFingerprint(result)
+        return isTargetDeviceMatch(
+            hasAttendanceUuid = hasUuid,
+            actualMac = actualMac,
+            actualName = actualName,
+            actualFingerprint = actualFingerprint,
+            learnedMac = BtTriggerStore.deviceMac.value,
+            learnedName = BtTriggerStore.deviceName.value,
+            learnedFingerprint = BtTriggerStore.deviceFingerprint.value,
+        )
     }
 
     private const val ACTIVE_BURST_INTERVAL_MS = 90_000L

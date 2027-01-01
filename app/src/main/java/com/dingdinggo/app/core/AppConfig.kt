@@ -186,17 +186,15 @@ object AppConfig {
      */
     fun skipDate(dateKey: Int) {
         // 注意：调用方必须确保这是**用户明确确认**后的调用。
-        // 历史教训：曾把确认弹窗的按钮做成 LiquidGlassButton，
-        // 它在 Dialog 首次组合时幽灵触发过一次 onClick，
-        // 导致"没点任何东西，跳过配置却被写入"。已在 ConfirmDialog 里修正。
-        prefs().edit().putInt(KEY_SKIP_DATE, dateKey).apply()
+        // 同步落盘（commit），确保紧接着重排闹钟、BLE 扫描与广播接收器立即读到最新跳过日。
+        prefs().edit().putInt(KEY_SKIP_DATE, dateKey).commit()
         _skipDate.value = dateKey
         _skipTodayFlow.value = dateKey == todayKey()
     }
 
     /** 取消跳过 */
     fun cancelSkip() {
-        prefs().edit().remove(KEY_SKIP_DATE).apply()
+        prefs().edit().remove(KEY_SKIP_DATE).commit()
         _skipDate.value = 0
         _skipTodayFlow.value = false
     }

@@ -74,6 +74,8 @@ object ArrivalTriggerCoordinator {
             val clockInDone = done.any { it.kind == PunchKind.CLOCK_IN }
             val clockOutDone = done.any { it.kind == PunchKind.CLOCK_OUT }
 
+            val (alarmInDone, alarmOutDone) = AlarmScheduler.readDoneToday(app, nowMillis)
+
             val decision = BtPunchRule.decide(
                 nowMillis = nowMillis,
                 settings = settings,
@@ -87,6 +89,34 @@ object ArrivalTriggerCoordinator {
 
             if (decision.shouldPunch) {
                 val kind = decision.kind ?: return
+                val slotDoneToday = when (kind) {
+                    PunchKind.CLOCK_IN -> alarmInDone
+                    PunchKind.CLOCK_OUT -> alarmOutDone
+                    PunchKind.MANUAL -> false
+                }
+                val guard = BtTriggerStore.readSlotGuardState(kind, nowMillis)
+                if (!ArrivalBackoffRule.shouldAllowArrivalTrigger(
+                        nowMillis = nowMillis,
+                        failCount = guard.failCount,
+                        lastFailAt = guard.lastFailAt,
+                        circuitOpen = guard.circuitOpen,
+                        slotDoneToday = slotDoneToday,
+                    )
+                ) {
+                    val reason = when {
+                        slotDoneToday -> "本班已结案"
+                        guard.circuitOpen || guard.failCount >= ArrivalBackoffRule.MAX_ARRIVAL_FAILURES_PER_SLOT ->
+                            "今日到岗触发已熔断（failCount=" + guard.failCount + "）"
+                        else -> {
+                            val remainSec = ((ArrivalBackoffRule.FAILURE_COOLDOWN_MS - (nowMillis - guard.lastFailAt)) / 1000L)
+                                .coerceAtLeast(0L)
+                            "上次失败退避冷却中（剩余 " + remainSec + " 秒）"
+                        }
+                    }
+                    Log.i(TAG, "到岗触发被拦截 source=" + source + " kind=" + kind + " reason=" + reason)
+                    return
+                }
+
                 val summary = if (source == PunchForegroundService.SOURCE_WIFI) {
                     decision.message.replace("考勤机", "公司 Wi-Fi")
                 } else {

@@ -90,6 +90,12 @@ data class HomeUiState(
      * 已经跳过了被跳过的那天 —— 直接拿它写"恢复X打卡"会指错日期。
      */
     val skippedDayLabel: String = "",
+
+    /** 未跳过时，「跳过」按钮实际将要跳过的日期键（yyyyMMdd） */
+    val skipTargetDateKey: Int = 0,
+
+    /** 未跳过时，「跳过」按钮展示的日期文案（"今天"/"明天"/周几） */
+    val skipTargetDayLabel: String = "",
     val todayClockIn: PunchLogEntity? = null,
     val todayClockOut: PunchLogEntity? = null,
     val health: HealthCheck.Report? = null,
@@ -315,7 +321,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var latePromptDismissedEpoch: Long = 0L
 
-    private companion object {
+    internal companion object {
         /**
          * 首帧之后多久才做启动期的重活。
          *
@@ -330,6 +336,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         /** tick 间隔：200ms 让秒位跳变更贴近真实秒边界 */
         const val TICK_INTERVAL_MS = 200L
+
+        /**
+         * 根据当前时刻与今日完成记录推断手动打卡的目标班次（纯函数，可直接单测）。
+         *
+         * 常规白班且两班均未打时：下班时间之前一律推断为上班卡（避免 14:01~18:29 被误判为下班卡
+         * 而触发早退红线阻断），下班时间及之后推断为下班卡。
+         */
+        internal fun inferManualKindFrom(
+            now: Long,
+            settings: com.dingdinggo.app.core.ScheduleSettings,
+            clockIn: PunchLogEntity?,
+            clockOut: PunchLogEntity?,
+        ): PunchKind = PunchSchedule.inferManualKind(
+            nowMillis = now,
+            settings = settings,
+            clockInDoneToday = clockIn != null,
+            clockOutDoneToday = clockOut != null,
+        )
     }
 
     /**
@@ -508,6 +532,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             null
         }
 
+        val skipTargetDateKey = PunchSchedule.resolveSkipTargetDateKey(
+            nowMillis = now,
+            settings = settings,
+            todayClockInDone = inLog != null,
+            todayClockOutDone = outLog != null,
+            nextSlot = slot,
+        )
+        val skipTargetDayLabel = if (skipTargetDateKey != 0) {
+            PunchSchedule.dayLabelForKey(now, skipTargetDateKey)
+        } else {
+            ""
+        }
+
         _ui.value = _ui.value.copy(
             now = now,
             nextSlot = slot,
@@ -522,6 +559,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } ?: PunchSchedule.vacationLabel(settings.activeDays),
             onVacation = slot == null,
             skippedDayLabel = PunchSchedule.dayLabelForKey(now, skippedDate),
+            skipTargetDateKey = skipTargetDateKey,
+            skipTargetDayLabel = skipTargetDayLabel,
             todayClockIn = inLog,
             todayClockOut = outLog,
             enabled = AppConfig.enabled.value,
@@ -609,9 +648,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 cachedScanInWindow = runCatching {
                     BtScanner.shouldKeepScanAliveNow(getApplication())
                 }.getOrDefault(true)
+                val skipped = AppConfig.skippedDateKey
+                    .takeIf { it != 0 }
+                    ?.let { setOf(it) }
+                    ?: emptySet()
                 val slot = PunchSchedule.nextSlot(
-                    System.currentTimeMillis(),
-                    AppConfig.settings.value,
+                    nowMillis = System.currentTimeMillis(),
+                    settings = AppConfig.settings.value,
+                    skippedDateKeys = skipped,
                 )
                 HealthCheck.check(getApplication(), slot)
             }
@@ -732,27 +776,53 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * 只影响自动触发，手动打卡永远生效。
      */
     fun setSkipToday(skip: Boolean) {
+        val app = getApplication<Application>()
         if (skip) {
-            val target = _ui.value.nextSlot?.targetAtMillis
-            if (target != null) {
-                AppConfig.skipDate(PunchSchedule.dateKey(target))
+            val todayKey = PunchSchedule.dateKey(System.currentTimeMillis())
+            val targetKey = _ui.value.skipTargetDateKey
+                .takeIf { it != 0 }
+                ?: _ui.value.nextSlot?.targetAtMillis?.let { PunchSchedule.dateKey(it) }
+                ?: todayKey
+            AppConfig.skipDate(targetKey)
+            if (targetKey == todayKey) {
+                runCatching {
+                    PunchNotifier.cancelLateConfirm(app)
+                    com.dingdinggo.app.exec.LateConfirmOverlay.hide()
+                    LateConfirmStore.markDeclined(app)
+                }
+                latePromptDismissedEpoch = 0L
+                _ui.value = _ui.value.copy(pendingLateConfirm = null)
             }
         } else {
             AppConfig.cancelSkip()
         }
         invalidateTodayCache()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { AlarmScheduler.scheduleNext(app) }
+            runCatching { BtScanner.renewAndReschedule(app) }
+            runCatching { com.dingdinggo.app.exec.KeepAliveService.refresh(app) }
+            refreshHealth()
+        }
     }
 
-    /** 手动触发一次打卡（兜底按钮） */
-    fun manualPunch(allowLate: Boolean = false) {
-        android.util.Log.i("MainViewModel", "manualPunch called, busy=" + _busy.value + " allowLate=" + allowLate)
+    /** 手动触发一次打卡（兜底按钮，优先级高于防迟到机制与跳过日） */
+    fun manualPunch(@Suppress("UNUSED_PARAMETER") allowLate: Boolean = true) {
+        android.util.Log.i("MainViewModel", "manualPunch called, busy=" + _busy.value)
         if (_busy.value) return
         _busy.value = true
+        val app = getApplication<Application>()
+        runCatching {
+            PunchNotifier.cancelLateConfirm(app)
+            com.dingdinggo.app.exec.LateConfirmOverlay.hide()
+            LateConfirmStore.clearPendingIfDone(app)
+        }
+        latePromptDismissedEpoch = 0L
+        _ui.value = _ui.value.copy(pendingLateConfirm = null)
         viewModelScope.launch {
             val kind = inferManualKind()
             try {
                 val intent = android.content.Intent(
-                    getApplication(),
+                    app,
                     PunchForegroundService::class.java,
                 ).apply {
                     action = PunchForegroundService.ACTION_EXECUTE
@@ -771,11 +841,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         startOfDay + minute * 60_000L,
                     )
                     putExtra(PunchForegroundService.EXTRA_SOURCE, PunchForegroundService.SOURCE_MANUAL)
-                    putExtra(PunchForegroundService.EXTRA_ALLOW_LATE, allowLate && kind == PunchKind.CLOCK_IN)
+                    putExtra(PunchForegroundService.EXTRA_ALLOW_LATE, kind == PunchKind.CLOCK_IN)
                 }
-                androidx.core.content.ContextCompat.startForegroundService(getApplication(), intent)
+                androidx.core.content.ContextCompat.startForegroundService(app, intent)
             } catch (t: Throwable) {
-                PunchNotifier.notifyStartBlocked(getApplication(), kind)
+                PunchNotifier.notifyStartBlocked(app, kind)
             } finally {
                 delay(1_500)
                 invalidateTodayCache()
@@ -792,33 +862,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             clockIn = s.todayClockIn,
             clockOut = s.todayClockOut,
         )
-    }
-
-    private fun inferManualKindFrom(
-        now: Long,
-        settings: com.dingdinggo.app.core.ScheduleSettings,
-        clockIn: PunchLogEntity?,
-        clockOut: PunchLogEntity?,
-    ): PunchKind {
-        val startOfDay = PunchSchedule.startOfDay(now)
-        val inAt = startOfDay + settings.clockInMinute * 60_000L
-        val outAt = startOfDay + settings.clockOutMinute * 60_000L
-
-        if (clockIn != null && clockOut != null) {
-            return if (kotlin.math.abs(now - outAt) <= kotlin.math.abs(now - inAt)) {
-                PunchKind.CLOCK_OUT
-            } else {
-                PunchKind.CLOCK_IN
-            }
-        }
-        if (clockIn != null && clockOut == null) return PunchKind.CLOCK_OUT
-        if (clockIn == null && clockOut != null) return PunchKind.CLOCK_IN
-
-        return if (kotlin.math.abs(now - outAt) <= kotlin.math.abs(now - inAt)) {
-            PunchKind.CLOCK_OUT
-        } else {
-            PunchKind.CLOCK_IN
-        }
     }
 
     // ---------- 蓝牙触发 ----------

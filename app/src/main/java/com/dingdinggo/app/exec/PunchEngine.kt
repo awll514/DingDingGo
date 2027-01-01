@@ -876,6 +876,14 @@ class PunchEngine(private val context: Context) {
                 if (!hasStrongAttendanceStructure(text)) return false
             }
 
+            // 4. 钉钉考勤「统计」页（同时含「出勤统计」「上班 未打卡 缺卡」），绝非打卡页
+            val looksLikeStatsPage = (text.contains("出勤统计") || text.contains("对统计结果有疑问")) &&
+                !hasStandalonePunchButtonText(text) &&
+                !text.contains("未进入考勤范围") &&
+                !text.contains("可外勤打卡") &&
+                !text.contains("已进入考勤范围")
+            if (looksLikeStatsPage) return false
+
             if (DingTalkUi.containsAlreadyPunchedDialog(text) != null) return true
             if (hasStandalonePunchButtonText(text)) return true
 
@@ -1310,6 +1318,10 @@ class PunchEngine(private val context: Context) {
          * 是否经用户显式确认放行迟到红线（仅对 [PunchKind.CLOCK_IN] 生效）。
          */
         allowLate: Boolean = false,
+        /**
+         * 是否跳过「跳过日」检查（手动立即打卡 / 用户显式确认打迟到卡时为 true）。
+         */
+        bypassSkip: Boolean = false,
     ): PunchResult {
         trace.clear()
 
@@ -1329,7 +1341,7 @@ class PunchEngine(private val context: Context) {
         // 而不是布尔值 —— 因为跳过可能设置的是明天。
         val skippedKey = AppConfig.skippedDateKey
         val nowKey = PunchSchedule.dateKey(System.currentTimeMillis())
-        if (kind != PunchKind.MANUAL && skippedKey != 0 && skippedKey == nowKey) {
+        if (!bypassSkip && kind != PunchKind.MANUAL && skippedKey != 0 && skippedKey == nowKey) {
             PunchAccessibilityService.get()?.endPunchSession()
             log("用户已跳过 " + skippedKey + "，本时段不执行")
             return PunchResult(

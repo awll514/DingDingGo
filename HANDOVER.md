@@ -1,6 +1,6 @@
 # 钉钉GO · 开发与维护交接文档（v1.0.0）
 
-> 最后更新：2026-12-12 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
+> 最后更新：2027-01-01 · 目标设备：Redmi K90 至尊版（HyperOS 3 / Android 16 / API 36）  
 > 仓库：`https://github.com/awll514/DingDingGo.git` · 分支：`master` · 包名：`com.dingdinggo.app` · 版本：`1.0.0`（`versionCode = 1`）
 
 ---
@@ -66,6 +66,10 @@
      - `PunchEngine.findValidSuccessSignal()` 与 `judgeResult()` / `evaluateVerifyStep()` 透传 `nowMillis`/`targetAt`，逆序逐行校验，匹配通用成功词前剔除对侧班次成功短语，并对带时间戳信号强制 `[-2min, +5min]` 近期时效与下班红线校验；
      - `extractActualPunchTime()` 移除 `BANNER_TIME_AFTER_REGEX` 中的裸 `已打卡` 并禁止跨「上班/下班」匹配、按匹配片段过滤班次，且快照提取开启 `requireFreshBanner = true`；
      - `collectSnapshot()` / `collectText()` 对同节点 `text == contentDescription` 去重，`isTargetDone()` / `extractStatusCardTime()` 两栏横排分支通过 `dedupeAdjacentTimedDoneHits()` 防止重复采集的 `09:30已打卡` 串味到第 2 栏下班卡。
+   - **手动打卡优先级、跳过日全链路拦截与不在公司误触发修复（2027-01-01）**：
+     - **手动立即执行打卡高于防迟到与跳过日**：`HomeScreen` 移除手动打卡的红色防迟到阻断弹窗（统一走常规确认窗）；`MainViewModel.manualPunch()` 无条件对 `CLOCK_IN` 放行 `EXTRA_ALLOW_LATE=true` 并清掉挂起的迟到确认通知/弹窗；`PunchSchedule.inferManualKind()` 修复两班都未打时 14:01~18:29 被误推断为 `CLOCK_OUT` 遭早退红线拦截的问题；`PunchEngine.execute()` 增加 `bypassSkip`、`PunchForegroundService` `ACTION_RESUME` 放行手动上班卡（严守下班早退红线不变）。
+     - **跳过日全链路生效**：`PunchSchedule.resolveSkipTargetDateKey()` 确保生效日且今日上下班未全完成时，即便已过 18:32 定时点也准确显示「跳过今天的自动打卡」；`AppConfig.skipDate()` / `cancelSkip()` 改为同步 `commit()`；`MainViewModel.setSkipToday()` 立即触发 `AlarmScheduler.scheduleNext()`、`BtScanner.renewAndReschedule()`、`KeepAliveService.refresh()` 并清理当日迟到确认；`PunchAlarmReceiver`、`PunchForegroundService`（自动来源静默退出）、`BtScanner.shouldKeepScanAliveNow()`、`KeepAliveService.buildStatusText()` 及 `MainViewModel.refreshHealth()` 全面接入跳过日拦截。
+     - **蓝牙考勤机严格匹配 + 到岗触发失败退避/当日熔断 + 统计页排除**：抽离纯规则 `BtDeviceMatchRule` 与 `ArrivalBackoffRule`；`BtScanner` 彻底移除 `return hasUuid || uuidUnknown` 假匹配兜底，未学习或 MAC/载荷指纹/真实设备名均不命中时一律拒绝（防家里陌生 `0xFE3C` 阿里系设备误触发），`BtDeviceLearner` 学习时同步保存厂商/服务数据十六进制指纹；`ArrivalTriggerCoordinator` 接入 `AlarmScheduler.readDoneToday()`、单班 10 分钟退避与 2 次失败当日熔断（外勤超时放弃或用户点悬浮条「X 取消」立即熔断）；`PunchEngine.isAttendancePage()` 排除钉钉考勤「统计」页（含 `出勤统计` / `对统计结果有疑问`）。
    - **设置页分组结构（`SettingsScreen.kt`）**：
      - 依次为：自动打卡 → 外观 → 打卡时间 → 蓝牙自动打卡 → 公司 Wi-Fi 自动打卡 → 安全 → 通知 → 打卡日志 → 关于（`版本 1.0.0`）→ **调试（「预览钉钉娘悬浮窗」与「预览迟到确认弹窗」）** → **权限与保活**。
 
@@ -93,7 +97,7 @@
 ## 三、开发、测试与验收命令
 
 ```powershell
-# 1. 运行全部单元测试（23 个测试类 / 216 个用例）
+# 1. 运行全部单元测试（26 个测试类 / 230 个用例）
 #    因 AGP 9.x 下 testDebugUnitTest 存在运行时 classpath 缺陷，统一使用该脚本直跑 JUnitCore
 powershell -ExecutionPolicy Bypass -File run-tests.ps1
 

@@ -381,11 +381,12 @@ fun HomeScreen(
                 .padding(vertical = 8.dp),
             contentAlignment = Alignment.Center,
         ) {
+            val skipTargetLabel = state.skipTargetDayLabel.ifEmpty { state.nextDayLabel }
             Text(
                 text = if (state.skipToday) {
                     "取消跳过" + state.skippedDayLabel
                 } else {
-                    "跳过" + state.nextDayLabel + "的自动打卡"
+                    "跳过" + skipTargetLabel + "的自动打卡"
                 },
                 color = if (state.skipToday) colors.success else colors.textTertiary,
                 fontSize = 12.sp,
@@ -433,46 +434,30 @@ fun HomeScreen(
 
     // ---------- 二次确认 ----------
     if (showPunchConfirm) {
-        if (state.manualPunchIsLate) {
-            val lateHint = if (state.manualPunchLateText.isNotBlank()) {
-                "当前已比预定上班时间晚 ${state.manualPunchLateText}（超过 55 秒迟到红线）"
-            } else {
-                "当前已超过上班迟到红线"
-            }
-            ConfirmDialog(
-                title = "当前已迟到，仍要打上班卡？",
-                message = "$lateHint。\n\n继续将立即解锁并打开钉钉完成打卡；若不打请点「暂不打卡」。",
-                confirmText = "确认打迟到卡",
-                dismissText = "暂不打卡",
-                danger = true,
-                onConfirm = {
-                    showPunchConfirm = false
-                    onManualPunch(true)
-                },
-                onDismiss = { showPunchConfirm = false },
-            )
-        } else {
-            ConfirmDialog(
-                title = "立即执行一次打卡？",
-                message = "会现在打开钉钉并真实点击打卡按钮，可能产生一条考勤记录。" +
-                    "如果不是上下班时间，钉钉可能拒绝或记为异常。",
-                confirmText = "立即打卡",
-                onConfirm = {
-                    showPunchConfirm = false
-                    onManualPunch(false)
-                },
-                onDismiss = { showPunchConfirm = false },
-            )
-        }
+        ConfirmDialog(
+            title = "立即执行一次打卡？",
+            message = "会现在打开钉钉并真实点击打卡按钮，可能产生一条考勤记录。" +
+                "手动立即打卡不受防迟到限制；如果不是上下班时间，钉钉可能拒绝或记为异常。",
+            confirmText = "立即打卡",
+            onConfirm = {
+                showPunchConfirm = false
+                onManualPunch(true)
+            },
+            onDismiss = { showPunchConfirm = false },
+        )
     }
 
     if (showSkipConfirm) {
         val skipping = !state.skipToday
-        val dayWord = state.nextDayLabel
+        val dayWord = if (skipping) {
+            state.skipTargetDayLabel.ifEmpty { state.nextDayLabel }
+        } else {
+            state.skippedDayLabel.ifEmpty { state.nextDayLabel }
+        }
         ConfirmDialog(
             title = if (skipping) "跳过" + dayWord + "的所有自动打卡？" else "恢复" + dayWord + "的自动打卡？",
             message = if (skipping) {
-                dayWord + "不会再自动打上班卡和下班卡，之后自动恢复。" +
+                dayWord + "不会再自动触发定时、蓝牙或 Wi-Fi 打卡，之后自动恢复。" +
                     "如果这天已经打过，已产生的记录不受影响。"
             } else {
                 dayWord + "剩余的打卡会重新按计划自动执行。已经错过的时间点不会补打。"
@@ -769,7 +754,7 @@ private fun BtStatusCard(
                                 append(" · 特征 UUID 0xFE3C")
                             }
                         } else {
-                            "按钉钉考勤机广播特征匹配（Service UUID 0xFE3C）"
+                            "请先在公司考勤机旁点击学习考勤机（未学习时不自动触发，避免误识别其他蓝牙设备）"
                         },
                     color = if (bt.missingPermission != null) colors.error else colors.textTertiary,
                     fontSize = 11.5.sp,

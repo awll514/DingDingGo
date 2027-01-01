@@ -8,6 +8,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.dingdinggo.app.core.AlarmScheduler
 import com.dingdinggo.app.core.AppConfig
+import com.dingdinggo.app.core.PunchSchedule
 import com.dingdinggo.app.data.db.PunchKind
 
 /**
@@ -47,6 +48,19 @@ class PunchAlarmReceiver : BroadcastReceiver() {
         // 但对"本次是否执行"没有 —— 少了这一行，关开关当天仍会被打一次卡。
         if (!AppConfig.enabled.value) {
             Log.i(TAG, "自动打卡已关闭，忽略本次闹钟 action=" + action)
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val targetDay = if (targetAt > 0L) PunchSchedule.dateKey(targetAt) else PunchSchedule.dateKey(now)
+        val nowDay = PunchSchedule.dateKey(now)
+        if (AppConfig.isSkipped(targetDay) || AppConfig.isSkipped(nowDay)) {
+            Log.i(
+                TAG,
+                "该日期已被跳过 (targetDay=" + targetDay + ", nowDay=" + nowDay +
+                    ")，忽略闹钟并顺延排班 action=" + action,
+            )
+            runCatching { AlarmScheduler.scheduleNext(context) }
             return
         }
 

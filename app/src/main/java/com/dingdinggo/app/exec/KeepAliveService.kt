@@ -435,7 +435,15 @@ class KeepAliveService : Service() {
         val uptimeMin = if (startedAt > 0) (now - startedAt) / 60_000L else 0L
 
         val nextText = runCatching {
-            val slot = PunchSchedule.nextSlot(now, AppConfig.settings.value)
+            val skipped = AppConfig.skippedDateKey
+                .takeIf { it != 0 }
+                ?.let { setOf(it) }
+                ?: emptySet()
+            val slot = PunchSchedule.nextSlot(
+                nowMillis = now,
+                settings = AppConfig.settings.value,
+                skippedDateKeys = skipped,
+            )
             if (slot == null) {
                 "今日无可打卡时段"
             } else {

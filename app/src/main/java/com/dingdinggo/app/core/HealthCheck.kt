@@ -334,9 +334,10 @@ object HealthCheck {
             if (BtTriggerStore.enabled.value) {
                 val blocker = BtScanner.blocker(context)
                 val bgBlocker = BtScanner.backgroundBlocker(context)
+                val learned = BtScanner.hasLearnedTarget()
                 val scanOk = BtTriggerStore.scanRegistered.value
                 val inWindow = BtScanner.shouldKeepScanAliveNow(context)
-                val btOk = blocker == null && bgBlocker == null && (scanOk || !inWindow)
+                val btOk = blocker == null && bgBlocker == null && learned && (scanOk || !inWindow)
                 items.add(
                     Item(
                         key = "bluetooth",
@@ -345,6 +346,7 @@ object HealthCheck {
                         detail = when {
                             blocker != null -> blocker
                             bgBlocker != null -> bgBlocker
+                            !learned -> "请先在公司考勤机旁点击学习考勤机（未学习时不自动触发，避免误识别其他蓝牙设备）"
                             scanOk && BtTriggerStore.present.value ->
                                 "扫描已注册 · 当前在考勤机范围内"
                             scanOk -> "扫描已注册 · 等待进入范围"

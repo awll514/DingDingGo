@@ -40,12 +40,30 @@ object BtTriggerStore {
     private const val KEY_EARLY_WINDOW_MIN = "bt_early_window_minutes"
     private const val KEY_MAC = "bt_device_mac"
     private const val KEY_NAME = "bt_device_name"
+    private const val KEY_FINGERPRINT = "bt_device_fingerprint"
     private const val KEY_SCAN_REGISTERED_AT = "bt_scan_registered_at"
     private const val KEY_SYNCED_IN_DAY = "bt_synced_in_day"
     private const val KEY_SYNCED_OUT_DAY = "bt_synced_out_day"
     private const val KEY_LAST_TRIGGER_AT = "bt_last_trigger_at"
     private const val KEY_LAST_TRIGGER_TEXT = "bt_last_trigger_text"
     private const val KEY_LAST_SEEN_AT = "bt_last_seen_at"
+
+    private const val KEY_ARRIVAL_GUARD_DAY_IN = "arrival_guard_day_in"
+    private const val KEY_ARRIVAL_FAIL_COUNT_IN = "arrival_fail_count_in"
+    private const val KEY_ARRIVAL_LAST_FAIL_IN = "arrival_last_fail_in"
+    private const val KEY_ARRIVAL_CIRCUIT_IN = "arrival_circuit_in"
+
+    private const val KEY_ARRIVAL_GUARD_DAY_OUT = "arrival_guard_day_out"
+    private const val KEY_ARRIVAL_FAIL_COUNT_OUT = "arrival_fail_count_out"
+    private const val KEY_ARRIVAL_LAST_FAIL_OUT = "arrival_last_fail_out"
+    private const val KEY_ARRIVAL_CIRCUIT_OUT = "arrival_circuit_out"
+
+    /** 某一班次在当日的到岗触发失败退避与熔断状态 */
+    data class SlotArrivalGuardState(
+        val failCount: Int,
+        val lastFailAt: Long,
+        val circuitOpen: Boolean,
+    )
 
     /** 默认早到窗口 2 小时 */
     const val DEFAULT_EARLY_WINDOW_MIN = 120
@@ -99,6 +117,9 @@ object BtTriggerStore {
     private val _deviceName = MutableStateFlow("")
     val deviceName: StateFlow<String> = _deviceName.asStateFlow()
 
+    private val _deviceFingerprint = MutableStateFlow("")
+    val deviceFingerprint: StateFlow<String> = _deviceFingerprint.asStateFlow()
+
     /** 蓝牙"在场"：最近 [PRESENCE_TTL_MS] 内扫到过考勤机 */
     private val _present = MutableStateFlow(false)
     val present: StateFlow<Boolean> = _present.asStateFlow()
@@ -132,6 +153,7 @@ object BtTriggerStore {
             .coerceIn(BtPunchRule.EARLY_WINDOW_RANGE)
         _deviceMac.value = p.getString(KEY_MAC, "") ?: ""
         _deviceName.value = p.getString(KEY_NAME, "") ?: ""
+        _deviceFingerprint.value = p.getString(KEY_FINGERPRINT, "") ?: ""
         _lastSeenAt.value = p.getLong(KEY_LAST_SEEN_AT, 0L)
         _lastTriggerAt.value = p.getLong(KEY_LAST_TRIGGER_AT, 0L)
         _lastTriggerText.value = p.getString(KEY_LAST_TRIGGER_TEXT, "") ?: ""
@@ -170,17 +192,28 @@ object BtTriggerStore {
     }
 
     /** 记下考勤机指纹（学习动作）。空 MAC 表示清除 */
-    fun saveDevice(mac: String, name: String) {
-        prefs().edit().putString(KEY_MAC, mac).putString(KEY_NAME, name).apply()
+    fun saveDevice(mac: String, name: String, fingerprint: String = "") {
+        prefs().edit()
+            .putString(KEY_MAC, mac)
+            .putString(KEY_NAME, name)
+            .putString(KEY_FINGERPRINT, fingerprint)
+            .commit()
         _deviceMac.value = mac
         _deviceName.value = name
-        Log.i(TAG, "已学习考勤机指纹 mac=" + mac + " name=" + name)
+        _deviceFingerprint.value = fingerprint
+        clearTodayArrivalGuards()
+        Log.i(TAG, "已学习考勤机指纹 mac=" + mac + " name=" + name + " hasFp=" + fingerprint.isNotBlank())
     }
 
     fun clearDevice() {
-        prefs().edit().remove(KEY_MAC).remove(KEY_NAME).apply()
+        prefs().edit()
+            .remove(KEY_MAC)
+            .remove(KEY_NAME)
+            .remove(KEY_FINGERPRINT)
+            .commit()
         _deviceMac.value = ""
         _deviceName.value = ""
+        _deviceFingerprint.value = ""
     }
 
     fun markScanRegistered(registered: Boolean) {
@@ -237,7 +270,124 @@ object BtTriggerStore {
     }
 
     fun clearTodaySync() {
-        prefs().edit().remove(KEY_SYNCED_IN_DAY).remove(KEY_SYNCED_OUT_DAY).apply()
+        prefs().edit().remove(KEY_SYNCED_IN_DAY).remove(KEY_SYNCED_OUT_DAY).commit()
+        clearTodayArrivalGuards()
+    }
+
+    private data class GuardKeys(
+        val dayKey: String,
+        val failCountKey: String,
+        val lastFailKey: String,
+        val circuitKey: String,
+    )
+
+    private fun guardKeysFor(kind: PunchKind): GuardKeys? = when (kind) {
+        PunchKind.CLOCK_IN -> GuardKeys(
+            KEY_ARRIVAL_GUARD_DAY_IN,
+            KEY_ARRIVAL_FAIL_COUNT_IN,
+            KEY_ARRIVAL_LAST_FAIL_IN,
+            KEY_ARRIVAL_CIRCUIT_IN,
+        )
+        PunchKind.CLOCK_OUT -> GuardKeys(
+            KEY_ARRIVAL_GUARD_DAY_OUT,
+            KEY_ARRIVAL_FAIL_COUNT_OUT,
+            KEY_ARRIVAL_LAST_FAIL_OUT,
+            KEY_ARRIVAL_CIRCUIT_OUT,
+        )
+        PunchKind.MANUAL -> null
+    }
+
+    /** 读取指定班次在 [nowMillis] 当日的到岗触发退避/熔断状态（跨天自动归零） */
+    fun readSlotGuardState(
+        kind: PunchKind,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): SlotArrivalGuardState {
+        val keys = guardKeysFor(kind) ?: return SlotArrivalGuardState(0, 0L, false)
+        val p = prefs()
+        val today = PunchSchedule.dateKey(nowMillis)
+        if (p.getInt(keys.dayKey, 0) != today) {
+            return SlotArrivalGuardState(0, 0L, false)
+        }
+        return SlotArrivalGuardState(
+            failCount = p.getInt(keys.failCountKey, 0),
+            lastFailAt = p.getLong(keys.lastFailKey, 0L),
+            circuitOpen = p.getBoolean(keys.circuitKey, false),
+        )
+    }
+
+    /** 记录一次到岗触发失败，同步落盘；达到上限时自动置熔断 */
+    fun recordArrivalFailure(
+        kind: PunchKind,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): SlotArrivalGuardState {
+        val keys = guardKeysFor(kind) ?: return SlotArrivalGuardState(0, 0L, false)
+        val current = readSlotGuardState(kind, nowMillis)
+        val nextCount = current.failCount + 1
+        val openCircuit = current.circuitOpen ||
+            ArrivalBackoffRule.shouldOpenCircuitAfterFailure(nextCount)
+        val today = PunchSchedule.dateKey(nowMillis)
+        prefs().edit()
+            .putInt(keys.dayKey, today)
+            .putInt(keys.failCountKey, nextCount)
+            .putLong(keys.lastFailKey, nowMillis)
+            .putBoolean(keys.circuitKey, openCircuit)
+            .commit()
+        Log.i(
+            TAG,
+            "记录到岗失败 kind=" + kind.name + " failCount=" + nextCount + " circuitOpen=" + openCircuit,
+        )
+        return SlotArrivalGuardState(nextCount, nowMillis, openCircuit)
+    }
+
+    /** 立即熔断指定班次当日的到岗触发（用于外勤超时放弃或用户手动取消） */
+    fun markArrivalCircuitOpen(
+        kind: PunchKind,
+        nowMillis: Long = System.currentTimeMillis(),
+    ) {
+        val keys = guardKeysFor(kind) ?: return
+        val current = readSlotGuardState(kind, nowMillis)
+        val today = PunchSchedule.dateKey(nowMillis)
+        prefs().edit()
+            .putInt(keys.dayKey, today)
+            .putInt(keys.failCountKey, current.failCount)
+            .putLong(keys.lastFailKey, current.lastFailAt)
+            .putBoolean(keys.circuitKey, true)
+            .commit()
+        Log.i(TAG, "已熔断今日到岗触发 kind=" + kind.name)
+    }
+
+    /** 打卡成功后清除指定班次的到岗失败与熔断记录 */
+    fun clearArrivalGuard(kind: PunchKind) {
+        val keys = guardKeysFor(kind) ?: return
+        prefs().edit()
+            .remove(keys.dayKey)
+            .remove(keys.failCountKey)
+            .remove(keys.lastFailKey)
+            .remove(keys.circuitKey)
+            .commit()
+    }
+
+    /** 清除今日上班/下班全部到岗失败与熔断记录 */
+    fun clearTodayArrivalGuards() {
+        val inKeys = guardKeysFor(PunchKind.CLOCK_IN)
+        val outKeys = guardKeysFor(PunchKind.CLOCK_OUT)
+        val editor = prefs().edit()
+        for (keys in listOfNotNull(inKeys, outKeys)) {
+            editor.remove(keys.dayKey)
+                .remove(keys.failCountKey)
+                .remove(keys.lastFailKey)
+                .remove(keys.circuitKey)
+        }
+        editor.commit()
+    }
+
+    /** 指定班次当日是否已被到岗触发熔断拦截 */
+    fun isSlotBlockedByArrivalGuard(
+        kind: PunchKind,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val state = readSlotGuardState(kind, nowMillis)
+        return state.circuitOpen || state.failCount >= ArrivalBackoffRule.MAX_ARRIVAL_FAILURES_PER_SLOT
     }
 
     /** 早到窗口的可选档位（分钟），给设置页的分段控件用 */
